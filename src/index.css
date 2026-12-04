@@ -1,0 +1,83 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --qi-violet: #7C4DFF;
+  --qi-pink: #FF4F9A;
+  --qi-turquoise: #2EE6C5;
+  --qi-bg-light: #F8F6FF;
+  --qi-surface-lavender: #ECE8F8;
+  --qi-night: #1B1530;
+
+  --qi-bg: #F8F6FF;
+  --qi-surface: #ECE8F8;
+  --qi-text: #1B1530;
+  --qi-border: rgba(27, 21, 48, 0.1);
+}
+
+.dark {
+  --qi-bg: #1B1530;
+  --qi-surface: rgba(236, 232, 248, 0.08);
+  --qi-text: #F8F6FF;
+  --qi-border: rgba(236, 232, 248, 0.14);
+}
+
+@layer base {
+  html,
+  body {
+    font-family: 'Roboto', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: var(--qi-bg);
+    color: var(--qi-text);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overscroll-behavior-y: contain;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-display,
+  .font-body {
+    font-family: 'Roboto', -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+}
+
+.qi-gradient-brand {
+  background: linear-gradient(135deg, #7C4DFF 0%, #FF4F9A 100%);
+}
+
+.qi-glass-light {
+  background: rgba(248, 246, 255, 0.78);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+}
+
+.qi-glass-dark {
+  background: rgba(27, 21, 48, 0.8);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+}
+
+/* Custom subtle scrollbars strictly using official palette */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(124, 77, 255, 0.28);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(124, 77, 255, 0.5);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .qi-motion-safe * {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
