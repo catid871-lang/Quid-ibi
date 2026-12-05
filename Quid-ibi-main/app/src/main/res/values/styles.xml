@@ -1,0 +1,10 @@
+<resources>
+    <style name="Theme.QuidIbi" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#7C4DFF</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">#F8F6FF</item>
+        <item name="android:navigationBarColor">#F8F6FF</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

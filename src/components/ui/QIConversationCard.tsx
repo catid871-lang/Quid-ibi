@@ -4,6 +4,7 @@ import {
   Check,
   CheckCheck,
   Clock,
+  FileText,
   Film,
   Image,
   Lock,
@@ -42,6 +43,8 @@ export const QIConversationCard: React.FC<QIConversationCardProps> = ({
     ? 'image'
     : lastMessage?.attachment?.type === 'video'
     ? 'video'
+    : lastMessage?.attachment
+    ? 'file'
     : null;
 
   return (
@@ -118,6 +121,9 @@ export const QIConversationCard: React.FC<QIConversationCardProps> = ({
                 )}
                 {mediaKind === 'video' && (
                   <Film className="w-3.5 h-3.5 text-[#1B1530]/55 dark:text-[#F8F6FF]/60 shrink-0" />
+                )}
+                {mediaKind === 'file' && (
+                  <FileText className="w-3.5 h-3.5 text-[#1B1530]/55 dark:text-[#F8F6FF]/60 shrink-0" />
                 )}
 
                 <p className="text-[13.5px] text-[#1B1530]/65 dark:text-[#F8F6FF]/65 truncate">

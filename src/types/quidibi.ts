@@ -29,10 +29,22 @@ export interface UserProfile {
 
 export interface MessageAttachment {
   id: string;
-  type: 'image' | 'video';
+  messageId?: string;
+  type: 'image' | 'video' | 'voice' | 'pdf' | 'document' | 'file';
   title: string;
-  paletteVariant: 'kinshasa' | 'studio' | 'sunset' | 'neon';
+  paletteVariant?: 'kinshasa' | 'studio' | 'sunset' | 'neon';
   durationSec?: number;
+  durationMs?: number;
+  storagePath?: string;
+  mimeType?: string;
+  originalFilename?: string;
+  extension?: string;
+  byteSize?: number;
+  width?: number;
+  height?: number;
+  signedUrl?: string | null;
+  localPreviewUrl?: string | null;
+  urlError?: string;
 }
 
 export interface MessageReaction {
@@ -42,6 +54,7 @@ export interface MessageReaction {
 }
 
 export type MessageDeliveryStatus = 'sending' | 'sent' | 'delivered' | 'read';
+export type MessageTransferState = 'uploading' | 'failed' | 'ready';
 
 export interface ChatMessage {
   id: string;
@@ -58,9 +71,19 @@ export interface ChatMessage {
   reactions: MessageReaction[];
   voiceNote?: {
     durationSec: number;
+    durationMs?: number;
     waveform: number[];
+    storagePath?: string;
+    mimeType?: string;
+    byteSize?: number;
+    signedUrl?: string | null;
+    localPreviewUrl?: string | null;
   };
   attachment?: MessageAttachment;
+  attachments?: MessageAttachment[];
+  transferState?: MessageTransferState;
+  uploadProgress?: number;
+  uploadError?: string;
 }
 
 export interface Conversation {

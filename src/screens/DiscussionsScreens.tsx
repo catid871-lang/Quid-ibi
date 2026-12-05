@@ -34,7 +34,7 @@ import { QIAvatar } from '../components/ui/QIAvatar';
 import { QIBadge } from '../components/ui/QIBadge';
 import { QIBottomSheet } from '../components/ui/QIBottomSheet';
 import { QIButton } from '../components/ui/QIButton';
-import { QIChatInput } from '../components/ui/QIChatInput';
+import { QIChatInput, type MediaDraftPayload } from '../components/ui/QIChatInput';
 import { QIConversationCard } from '../components/ui/QIConversationCard';
 import { QIEmptyState } from '../components/ui/QIEmptyState';
 import { QIIconButton } from '../components/ui/QIIconButton';
@@ -703,10 +703,11 @@ interface ChatRoomProps {
   onBack: () => void;
   onSendMessage: (payload: {
     text: string;
-    attachment?: MessageAttachment;
-    voiceDurationSec?: number;
+    media?: MediaDraftPayload;
     replyToId?: string;
-  }) => void;
+  }) => void | Promise<void>;
+  onRetrySendMessage?: (message: ChatMessage) => void;
+  isSendingMessage?: boolean;
   onReactMessage: (msgId: string, emoji: string) => void;
   onDeleteMessage: (msgId: string) => void;
   onCopyText: (text: string) => void;
@@ -735,6 +736,8 @@ export const ChatRoomView: React.FC<ChatRoomProps> = ({
   onDraftChange,
   onBack,
   onSendMessage,
+  onRetrySendMessage,
+  isSendingMessage = false,
   onReactMessage,
   onDeleteMessage,
   onCopyText,
@@ -775,7 +778,9 @@ export const ChatRoomView: React.FC<ChatRoomProps> = ({
     const nonMembers = contacts.filter(
       (c) => !c.isBlocked && !conversation.participantIds.includes(c.id)
     );
-    const sharedMedia = messages.filter((m) => Boolean(m.attachment));
+    const sharedMedia = messages.filter(
+      (m) => !m.deletedAt && Boolean(m.attachment || m.voiceNote)
+    );
 
     return (
       <div className="flex flex-col h-full bg-[#F8F6FF] dark:bg-[#1B1530]">
@@ -910,22 +915,37 @@ export const ChatRoomView: React.FC<ChatRoomProps> = ({
           {/* Shared Media */}
           <div className="space-y-2">
             <h4 className="font-display font-semibold text-sm">
-              Médias partagés ({sharedMedia.length})
+              Médias & fichiers partagés ({sharedMedia.length})
             </h4>
             {sharedMedia.length === 0 ? (
               <p className="text-xs text-[#1B1530]/60 dark:text-[#F8F6FF]/60">
-                Aucune photo ou vidéo partagée dans cette discussion.
+                Aucune photo, vidéo, note vocale ou document partagé dans cette discussion.
               </p>
             ) : (
               <div className="grid grid-cols-2 gap-2.5">
-                {sharedMedia.map((m) => (
-                  <div
-                    key={m.id}
-                    className="p-3 rounded-2xl bg-[#ECE8F8] dark:bg-[#ECE8F8]/10 text-xs font-medium truncate"
-                  >
-                    {m.attachment?.title}
-                  </div>
-                ))}
+                {sharedMedia.map((m) => {
+                  const att = m.attachment;
+                  const title =
+                    att?.originalFilename ??
+                    att?.title ??
+                    (m.voiceNote ? 'Message vocal' : 'Pièce jointe');
+                  const thumbSrc = att?.type === 'image' ? (att.signedUrl ?? att.localPreviewUrl) : null;
+                  return (
+                    <div
+                      key={m.id}
+                      className="p-2.5 rounded-2xl bg-[#ECE8F8] dark:bg-[#ECE8F8]/10 text-xs font-medium flex items-center gap-2 min-w-0"
+                    >
+                      {thumbSrc && (
+                        <img
+                          src={thumbSrc}
+                          alt={title}
+                          className="w-8 h-8 rounded-lg object-cover shrink-0"
+                        />
+                      )}
+                      <span className="truncate">{title}</span>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1089,6 +1109,7 @@ export const ChatRoomView: React.FC<ChatRoomProps> = ({
                 onReact={onReactMessage}
                 onCopy={onCopyText}
                 onDelete={onDeleteMessage}
+                onRetrySend={onRetrySendMessage}
               />
             );
           })
@@ -1111,13 +1132,15 @@ export const ChatRoomView: React.FC<ChatRoomProps> = ({
         value={draft}
         onChange={onDraftChange}
         replyTarget={replyTarget}
+        isSending={isSendingMessage}
         onCancelReply={() => setReplyTarget(null)}
-        onSend={(payload) => {
-          onSendMessage({
-            ...payload,
-            replyToId: replyTarget?.id,
-          });
+        onSend={async (payload) => {
+          const replyId = replyTarget?.id;
           setReplyTarget(null);
+          await onSendMessage({
+            ...payload,
+            replyToId: replyId,
+          });
         }}
       />
 

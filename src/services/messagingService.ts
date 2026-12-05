@@ -1,9 +1,17 @@
 import { supabase } from '../lib/supabase';
-import { isUuid } from '../utils/quidibiLogic';
+import { formatCallDuration, isUuid } from '../utils/quidibiLogic';
+import {
+  CHAT_MEDIA_SIGNED_TTL_SEC,
+  createSignedChatMediaUrls,
+  mapDatabaseAttachmentRow,
+  removeChatMediaObject,
+  uploadChatMedia,
+} from './mediaService';
 import type {
   AvatarStyleId,
   ChatMessage,
   Conversation,
+  MessageAttachment,
   MessageDeliveryStatus,
 } from '../types/quidibi';
 
@@ -41,6 +49,9 @@ export interface MessageReceiptRow {
 export const MESSAGE_SELECT_COLUMNS =
   'id, conversation_id, sender_id, message_type, client_message_id, reply_to_message_id, body, ciphertext, encryption_nonce, encryption_version, created_at, edited_at, deleted_at';
 
+export const MESSAGE_ATTACHMENT_SELECT_COLUMNS =
+  'id, message_id, storage_path, mime_type, original_filename, byte_size, duration_ms, width, height, created_at';
+
 /**
  * Minimum delay (ms) after message insertion before a delivered_at timestamp
  * can be considered an explicit device-level delivery confirmation rather than
@@ -73,6 +84,21 @@ function parseTimestampMs(value: unknown): number | null {
   return null;
 }
 
+function buildDeterministicWaveform(seedKey: string, bars = 20): number[] {
+  let hash = 2166136261;
+  for (let i = 0; i < seedKey.length; i++) {
+    hash ^= seedKey.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const out: number[] = [];
+  for (let i = 0; i < bars; i++) {
+    hash ^= (i + 1) * 37;
+    hash = Math.imul(hash, 16777619);
+    out.push(24 + ((hash >>> 0) % 68));
+  }
+  return out;
+}
+
 export function mapMessagingRpcError(error: {
   message?: string;
   code?: string;
@@ -96,10 +122,7 @@ export function mapMessagingRpcError(error: {
     };
   }
 
-  if (
-    lower.includes('blocked') ||
-    lower.includes('block')
-  ) {
+  if (lower.includes('blocked') || lower.includes('block')) {
     return {
       message: 'Conversation impossible : cet utilisateur est bloqué ou t’a bloqué.',
       reason: 'blocked',
@@ -186,7 +209,9 @@ export function deriveMessageStatus(
 export function mapDatabaseMessage(
   row: Record<string, unknown>,
   receipts: MessageReceiptRow[],
-  currentUserId: string
+  currentUserId: string,
+  attachmentRows: Record<string, unknown>[] = [],
+  signedUrlByPath: Map<string, string> = new Map()
 ): ChatMessage {
   const createdAt = parseTimestampMs(row.created_at) ?? Date.now();
   const editedAt = parseTimestampMs(row.edited_at) ?? undefined;
@@ -200,8 +225,44 @@ export function mapDatabaseMessage(
     currentUserId
   );
 
+  const msgId = String(row.id);
+  const messageType = typeof row.message_type === 'string' ? row.message_type : 'text';
+
+  const mappedAttachments: MessageAttachment[] = deletedAt
+    ? []
+    : attachmentRows.map((att) => {
+        const path = typeof att.storage_path === 'string' ? att.storage_path : '';
+        const signedUrl = path ? signedUrlByPath.get(path) ?? null : null;
+        return mapDatabaseAttachmentRow(att, signedUrl, messageType);
+      });
+
+  const primaryAtt = mappedAttachments[0];
+  const isVoiceMessage =
+    !deletedAt &&
+    (messageType === 'voice' ||
+      messageType === 'audio' ||
+      primaryAtt?.type === 'voice');
+
+  const voiceNote = isVoiceMessage
+    ? {
+        durationSec:
+          primaryAtt?.durationSec ??
+          (primaryAtt?.durationMs !== undefined
+            ? Math.max(1, Math.round(primaryAtt.durationMs / 1000))
+            : 1),
+        durationMs: primaryAtt?.durationMs,
+        waveform: buildDeterministicWaveform(primaryAtt?.id ?? msgId, 20),
+        storagePath: primaryAtt?.storagePath,
+        mimeType: primaryAtt?.mimeType,
+        byteSize: primaryAtt?.byteSize,
+        signedUrl: primaryAtt?.signedUrl ?? null,
+      }
+    : undefined;
+
+  const nonVoiceAttachment = !isVoiceMessage ? primaryAtt : undefined;
+
   return {
-    id: String(row.id),
+    id: msgId,
     conversationId: String(row.conversation_id),
     senderId: String(row.sender_id),
     text: deletedAt ? '' : String(row.body ?? row.ciphertext ?? ''),
@@ -209,18 +270,24 @@ export function mapDatabaseMessage(
     status,
     clientMessageId:
       typeof row.client_message_id === 'string' ? row.client_message_id : undefined,
-    messageType: typeof row.message_type === 'string' ? row.message_type : 'text',
+    messageType,
     replyToId:
       typeof row.reply_to_message_id === 'string' ? row.reply_to_message_id : undefined,
     editedAt,
     deletedAt,
     reactions: [],
+    voiceNote,
+    attachment: nonVoiceAttachment,
+    attachments: mappedAttachments.length > 0 ? mappedAttachments : undefined,
+    transferState: 'ready',
   };
 }
 
 /**
  * Deduplicates incoming Realtime or confirmed RPC/INSERT messages against optimistic entries
  * by matching either `id` or `clientMessageId`.
+ * Preserves signed URLs / voiceNote / attachment if the incoming payload lacked them
+ * (e.g. a Realtime UPDATE or INSERT fired before `message_attachments` completed).
  */
 export function mergeIncomingMessage(
   existingList: ChatMessage[],
@@ -239,7 +306,6 @@ export function mergeIncomingMessage(
   }
 
   const current = existingList[matchIdx];
-  // Preserve higher known delivery status if incoming is a fresh INSERT event while read_at already arrived
   const rank: Record<MessageDeliveryStatus, number> = {
     sending: 0,
     sent: 1,
@@ -251,11 +317,48 @@ export function mergeIncomingMessage(
       ? current.status
       : incoming.status;
 
+  const mergedAttachment = incoming.deletedAt
+    ? undefined
+    : incoming.attachment
+    ? {
+        ...current.attachment,
+        ...incoming.attachment,
+        signedUrl: incoming.attachment.signedUrl ?? current.attachment?.signedUrl ?? null,
+        localPreviewUrl:
+          incoming.attachment.localPreviewUrl ?? current.attachment?.localPreviewUrl ?? null,
+      }
+    : current.attachment;
+
+  const mergedVoiceNote = incoming.deletedAt
+    ? undefined
+    : incoming.voiceNote
+    ? {
+        ...current.voiceNote,
+        ...incoming.voiceNote,
+        signedUrl: incoming.voiceNote.signedUrl ?? current.voiceNote?.signedUrl ?? null,
+        localPreviewUrl:
+          incoming.voiceNote.localPreviewUrl ?? current.voiceNote?.localPreviewUrl ?? null,
+        waveform:
+          current.voiceNote?.waveform && current.voiceNote.waveform.length > 0
+            ? current.voiceNote.waveform
+            : incoming.voiceNote.waveform,
+      }
+    : current.voiceNote;
+
   const next = [...existingList];
   next[matchIdx] = {
     ...current,
     ...incoming,
     status: mergedStatus,
+    attachment: mergedAttachment,
+    attachments:
+      incoming.attachments && incoming.attachments.length > 0
+        ? incoming.attachments
+        : current.attachments,
+    voiceNote: mergedVoiceNote,
+    transferState: incoming.transferState ?? 'ready',
+    uploadProgress: undefined,
+    uploadError: undefined,
   };
   return next;
 }
@@ -275,7 +378,10 @@ function normalizeAvatarStyle(raw: unknown): AvatarStyleId {
     : 'prism';
 }
 
-function formatMessagePreview(row: Record<string, unknown>): string {
+function formatMessagePreview(
+  row: Record<string, unknown>,
+  attachment?: Record<string, unknown>
+): string {
   if (row.deleted_at) return 'Message supprimé';
   const msgType = typeof row.message_type === 'string' ? row.message_type : 'text';
   const body = typeof row.body === 'string' ? row.body.trim() : '';
@@ -283,9 +389,22 @@ function formatMessagePreview(row: Record<string, unknown>): string {
   if (typeof row.ciphertext === 'string' && row.ciphertext.trim()) {
     return 'Message chiffré';
   }
-  if (msgType === 'voice') return 'Message vocal';
-  if (msgType === 'image') return 'Photo';
-  if (msgType === 'video') return 'Vidéo';
+  const origName =
+    typeof attachment?.original_filename === 'string'
+      ? attachment.original_filename.trim()
+      : '';
+  const durationMs =
+    typeof attachment?.duration_ms === 'number' ? attachment.duration_ms : undefined;
+  if (msgType === 'voice' || msgType === 'audio') {
+    return durationMs !== undefined
+      ? `Message vocal · ${formatCallDuration(Math.max(1, Math.round(durationMs / 1000)))}`
+      : 'Message vocal';
+  }
+  if (msgType === 'image') return origName ? `📷 ${origName}` : 'Photo';
+  if (msgType === 'video') return origName ? `🎬 ${origName}` : 'Vidéo';
+  if (msgType === 'file' || msgType === 'document' || msgType === 'pdf') {
+    return origName ? `📎 ${origName}` : 'Pièce jointe';
+  }
   return '';
 }
 
@@ -405,7 +524,9 @@ export const messagingService = {
       });
 
       if (rpcErr) {
-        const mapped = mapMessagingRpcError(rpcErr as { message?: string; code?: string; status?: number });
+        const mapped = mapMessagingRpcError(
+          rpcErr as { message?: string; code?: string; status?: number }
+        );
         return {
           ok: false,
           error: mapped.message,
@@ -449,15 +570,75 @@ export const messagingService = {
   },
 
   /**
-   * Fetches paginated messages for a conversation using real `public.messages` columns
-   * and joins `public.message_receipts` to compute honest delivery/read status.
+   * Fetches attachments for a list of message IDs and signs private URLs
+   * from `quiibi-chat-media`.
+   */
+  async fetchSignedAttachmentsForMessages(
+    messageIds: string[],
+    deps?: {
+      client?: MessagingClient | null;
+      signUrls?: (paths: string[]) => Promise<Map<string, string>>;
+    }
+  ): Promise<{
+    byMessageId: Map<string, Record<string, unknown>[]>;
+    signedUrlByPath: Map<string, string>;
+  }> {
+    const byMessageId = new Map<string, Record<string, unknown>[]>();
+    const client = deps && 'client' in deps ? deps.client : supabase;
+    const validIds = messageIds.filter((id) => Boolean(id));
+
+    if (!client || validIds.length === 0) {
+      return { byMessageId, signedUrlByPath: new Map() };
+    }
+
+    try {
+      const { data: attRows, error } = await client
+        .from('message_attachments')
+        .select(MESSAGE_ATTACHMENT_SELECT_COLUMNS)
+        .in('message_id', validIds);
+
+      if (error || !attRows || attRows.length === 0) {
+        return { byMessageId, signedUrlByPath: new Map() };
+      }
+
+      const storagePaths: string[] = [];
+      for (const att of attRows as Record<string, unknown>[]) {
+        const msgId = String(att.message_id ?? '');
+        if (!msgId) continue;
+        const list = byMessageId.get(msgId) ?? [];
+        list.push(att);
+        byMessageId.set(msgId, list);
+        if (typeof att.storage_path === 'string' && att.storage_path.length > 0) {
+          storagePaths.push(att.storage_path);
+        }
+      }
+
+      const signBatch =
+        deps?.signUrls ??
+        ((paths: string[]) =>
+          createSignedChatMediaUrls(paths, CHAT_MEDIA_SIGNED_TTL_SEC, { client }));
+      const signedUrlByPath = await signBatch(storagePaths);
+
+      return { byMessageId, signedUrlByPath };
+    } catch {
+      return { byMessageId, signedUrlByPath: new Map() };
+    }
+  },
+
+  /**
+   * Fetches paginated messages for a conversation using real `public.messages` columns,
+   * joins `public.message_receipts` and `public.message_attachments`, and generates
+   * short-lived signed URLs for `quiibi-chat-media`.
    */
   async fetchMessages(
     conversationId: string,
     currentUserId: string,
     beforeCursor?: string | null,
     limit = 30,
-    deps?: { client?: MessagingClient | null }
+    deps?: {
+      client?: MessagingClient | null;
+      signUrls?: (paths: string[]) => Promise<Map<string, string>>;
+    }
   ): Promise<FetchMessagesResult> {
     if (!isUuid(conversationId) || !isUuid(currentUserId)) {
       return {
@@ -504,23 +685,36 @@ export const messagingService = {
       const rows = [...rawRows].reverse() as Record<string, unknown>[];
       const messageIds = rows.map((r) => String(r.id));
 
-      const { data: receiptRows } = await client
-        .from('message_receipts')
-        .select('message_id, user_id, delivered_at, read_at')
-        .in('message_id', messageIds);
+      const [receiptsRes, attachmentsHydrated] = await Promise.all([
+        client
+          .from('message_receipts')
+          .select('message_id, user_id, delivered_at, read_at')
+          .in('message_id', messageIds),
+        this.fetchSignedAttachmentsForMessages(messageIds, {
+          client,
+          signUrls: deps?.signUrls,
+        }),
+      ]);
 
       const receiptsByMsgId = new Map<string, MessageReceiptRow[]>();
-      if (receiptRows) {
-        for (const rc of receiptRows as MessageReceiptRow[]) {
+      if (receiptsRes.data) {
+        for (const rc of receiptsRes.data as MessageReceiptRow[]) {
           const list = receiptsByMsgId.get(rc.message_id) ?? [];
           list.push(rc);
           receiptsByMsgId.set(rc.message_id, list);
         }
       }
 
-      const messages = rows.map((row) =>
-        mapDatabaseMessage(row, receiptsByMsgId.get(String(row.id)) ?? [], currentUserId)
-      );
+      const messages = rows.map((row) => {
+        const msgId = String(row.id);
+        return mapDatabaseMessage(
+          row,
+          receiptsByMsgId.get(msgId) ?? [],
+          currentUserId,
+          attachmentsHydrated.byMessageId.get(msgId) ?? [],
+          attachmentsHydrated.signedUrlByPath
+        );
+      });
 
       const earliestRow = rawRows[rawRows.length - 1] as Record<string, unknown> | undefined;
       const nextCursor =
@@ -555,6 +749,7 @@ export const messagingService = {
       clientMessageId?: string;
       replyToMessageId?: string;
       messageType?: string;
+      allowEmptyBody?: boolean;
       ciphertext?: string;
       encryptionNonce?: string;
       encryptionVersion?: number;
@@ -565,7 +760,7 @@ export const messagingService = {
     const ciphertext = params.ciphertext?.trim() ?? '';
     const encryptionNonce = params.encryptionNonce?.trim() ?? '';
 
-    if (!text && !ciphertext) {
+    if (!text && !ciphertext && !params.allowEmptyBody) {
       return { error: 'Message vide.' };
     }
 
@@ -666,6 +861,190 @@ export const messagingService = {
   },
 
   /**
+   * Sends a voice note or file/media attachment in strict sequence:
+   * 1. Validate (incl. magic bytes) and upload binary to private bucket `quiibi-chat-media`.
+   * 2. Insert `public.messages` row with idempotent `client_message_id`.
+   * 3. Insert `public.message_attachments` row linked to `message_id`.
+   * Rolls back orphaned Storage object if DB steps fail.
+   */
+  async sendMediaMessage(
+    params: {
+      conversationId: string;
+      senderId: string;
+      file: File | Blob;
+      originalFilename: string;
+      text?: string;
+      clientMessageId?: string;
+      replyToMessageId?: string;
+      forceVoice?: boolean;
+      prebufferedBytes?: ArrayBuffer;
+      durationMs?: number;
+      width?: number;
+      height?: number;
+      waveform?: number[];
+      onProgress?: (percent: number) => void;
+    },
+    deps?: {
+      client?: MessagingClient | null;
+      uploadMedia?: typeof uploadChatMedia;
+      removeMedia?: typeof removeChatMediaObject;
+    }
+  ): Promise<{ message?: ChatMessage; error?: string; code?: string }> {
+    if (!isUuid(params.conversationId) || !isUuid(params.senderId)) {
+      return { error: 'Identifiant de conversation ou d’expéditeur invalide.' };
+    }
+
+    if (params.replyToMessageId && !isUuid(params.replyToMessageId)) {
+      return { error: 'Le message cité n’est pas encore enregistré sur le serveur.' };
+    }
+
+    const client = deps && 'client' in deps ? deps.client : supabase;
+    if (!client) {
+      return { error: 'Client Supabase indisponible.' };
+    }
+
+    const clientMessageId =
+      params.clientMessageId && isUuid(params.clientMessageId)
+        ? params.clientMessageId
+        : generateClientMessageId();
+
+    const uploadFn = deps?.uploadMedia ?? uploadChatMedia;
+    const removeFn = deps?.removeMedia ?? removeChatMediaObject;
+
+    // STEP 1: Validate & upload file to `quiibi-chat-media`
+    const uploadRes = await uploadFn(
+      {
+        conversationId: params.conversationId,
+        senderId: params.senderId,
+        clientMessageId,
+        file: params.file,
+        originalFilename: params.originalFilename,
+        forceVoice: params.forceVoice,
+        prebufferedBytes: params.prebufferedBytes,
+        durationMs: params.durationMs,
+        width: params.width,
+        height: params.height,
+        onProgress: params.onProgress,
+      },
+      { client }
+    );
+
+    if (
+      !uploadRes.ok ||
+      !uploadRes.storagePath ||
+      !uploadRes.mimeType ||
+      !uploadRes.messageType
+    ) {
+      return { error: uploadRes.error ?? 'Échec du téléversement de la pièce jointe.' };
+    }
+
+    params.onProgress?.(82);
+
+    // STEP 2: Insert parent message row in `public.messages`
+    const msgRes = await this.sendMessage(
+      {
+        conversationId: params.conversationId,
+        senderId: params.senderId,
+        text: params.text ?? '',
+        clientMessageId,
+        replyToMessageId: params.replyToMessageId,
+        messageType: uploadRes.messageType,
+        allowEmptyBody: true,
+      },
+      { client }
+    );
+
+    if (!msgRes.message || msgRes.error) {
+      await removeFn(uploadRes.storagePath, { client });
+      return {
+        error: msgRes.error ?? 'Message non enregistré après téléversement.',
+        code: msgRes.code,
+      };
+    }
+
+    params.onProgress?.(92);
+
+    // STEP 3: Insert metadata row in `public.message_attachments`
+    const attachmentInsertPayload: Record<string, unknown> = {
+      message_id: msgRes.message.id,
+      storage_path: uploadRes.storagePath,
+      mime_type: uploadRes.mimeType,
+      original_filename: uploadRes.originalFilename ?? params.originalFilename,
+      byte_size: uploadRes.byteSize ?? params.file.size,
+      duration_ms: uploadRes.durationMs ?? null,
+      width: uploadRes.width ?? null,
+      height: uploadRes.height ?? null,
+    };
+
+    try {
+      const { data: attData, error: attErr } = await client
+        .from('message_attachments')
+        .insert(attachmentInsertPayload)
+        .select(MESSAGE_ATTACHMENT_SELECT_COLUMNS)
+        .single();
+
+      if (attErr || !attData) {
+        await removeFn(uploadRes.storagePath, { client });
+        return {
+          error:
+            attErr?.message ??
+            'Pièce jointe téléversée mais non enregistrée dans message_attachments.',
+          code: attErr?.code,
+        };
+      }
+
+      const signedUrlMap = new Map<string, string>();
+      if (uploadRes.signedUrl) {
+        signedUrlMap.set(uploadRes.storagePath, uploadRes.signedUrl);
+      }
+
+      const mappedAttachment = mapDatabaseAttachmentRow(
+        attData as Record<string, unknown>,
+        uploadRes.signedUrl ?? null,
+        uploadRes.messageType
+      );
+
+      const isVoice = uploadRes.messageType === 'voice';
+      const hydratedMsg: ChatMessage = {
+        ...msgRes.message,
+        messageType: uploadRes.messageType,
+        voiceNote: isVoice
+          ? {
+              durationSec:
+                mappedAttachment.durationSec ??
+                (params.durationMs !== undefined
+                  ? Math.max(1, Math.round(params.durationMs / 1000))
+                  : 1),
+              durationMs: mappedAttachment.durationMs ?? params.durationMs,
+              waveform:
+                params.waveform && params.waveform.length > 0
+                  ? params.waveform
+                  : buildDeterministicWaveform(mappedAttachment.id, 20),
+              storagePath: mappedAttachment.storagePath,
+              mimeType: mappedAttachment.mimeType,
+              byteSize: mappedAttachment.byteSize,
+              signedUrl: mappedAttachment.signedUrl ?? null,
+            }
+          : undefined,
+        attachment: !isVoice ? mappedAttachment : undefined,
+        attachments: [mappedAttachment],
+        transferState: 'ready',
+      };
+
+      params.onProgress?.(100);
+      return { message: hydratedMsg };
+    } catch (err) {
+      await removeFn(uploadRes.storagePath, { client });
+      return {
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Erreur lors de l’enregistrement de la pièce jointe.',
+      };
+    }
+  },
+
+  /**
    * Marks a message as read by setting `read_at` on the recipient's `message_receipts` row.
    * Preserves existing `delivered_at` created by `after_message_insert`.
    */
@@ -741,6 +1120,7 @@ export const messagingService = {
   /**
    * Subscribes to Realtime events for a specific conversation:
    * - INSERT and UPDATE on `public.messages` filtered by `conversation_id`
+   * - INSERT on `public.message_attachments` (hydrates attachments + signed URLs in real time)
    * - INSERT and UPDATE on `public.message_receipts`
    */
   subscribeToConversation(
@@ -753,6 +1133,35 @@ export const messagingService = {
     }
   ): () => void {
     if (!supabase || !isUuid(conversationId) || !isUuid(currentUserId)) return () => {};
+
+    let disposed = false;
+
+    const hydrateRealtimeAttachments = async (baseRow: Record<string, unknown>) => {
+      const msgId = String(baseRow.id ?? '');
+      const msgType = typeof baseRow.message_type === 'string' ? baseRow.message_type : 'text';
+      if (!msgId || msgType === 'text' || baseRow.deleted_at) return;
+
+      const delays = [120, 450, 1100];
+      for (const delay of delays) {
+        await new Promise((r) => window.setTimeout(r, delay));
+        if (disposed) return;
+        const { byMessageId, signedUrlByPath } = await this.fetchSignedAttachmentsForMessages([
+          msgId,
+        ]);
+        const attRows = byMessageId.get(msgId) ?? [];
+        if (attRows.length > 0 && callbacks.onMessageUpdate) {
+          const hydrated = mapDatabaseMessage(
+            baseRow,
+            [],
+            currentUserId,
+            attRows,
+            signedUrlByPath
+          );
+          callbacks.onMessageUpdate(hydrated);
+          return;
+        }
+      }
+    };
 
     const channelName = `conv_realtime_${conversationId}_${Date.now()}`;
     const channel = supabase
@@ -769,6 +1178,9 @@ export const messagingService = {
           const row = payload.new as Record<string, unknown>;
           const msg = mapDatabaseMessage(row, [], currentUserId);
           callbacks.onMessage(msg);
+          if (msg.messageType && msg.messageType !== 'text' && !row.deleted_at) {
+            void hydrateRealtimeAttachments(row);
+          }
         }
       )
       .on(
@@ -804,6 +1216,7 @@ export const messagingService = {
       .subscribe();
 
     return () => {
+      disposed = true;
       if (supabase) {
         void supabase.removeChannel(channel);
       }
@@ -812,7 +1225,7 @@ export const messagingService = {
 
   /**
    * Loads all conversations for the authenticated user from Supabase, including peer profiles
-   * and latest message preview.
+   * and latest message preview (with attachment filename / voice duration if body is empty).
    */
   async fetchUserConversations(
     currentUserId: string,
@@ -890,7 +1303,10 @@ export const messagingService = {
 
         if (profilesData) {
           peerProfilesMap = new Map(
-            profilesData.map((p) => [String(p.id), p as typeof peerProfilesMap extends Map<string, infer V> ? V : never])
+            profilesData.map((p) => [
+              String(p.id),
+              p as typeof peerProfilesMap extends Map<string, infer V> ? V : never,
+            ])
           );
         }
       }
@@ -898,7 +1314,9 @@ export const messagingService = {
       // Fetch recent messages to populate lastMessageText & unreadCount
       const { data: recentMsgs } = await client
         .from('messages')
-        .select('id, conversation_id, sender_id, message_type, body, ciphertext, created_at, deleted_at')
+        .select(
+          'id, conversation_id, sender_id, message_type, body, ciphertext, created_at, deleted_at'
+        )
         .in('conversation_id', convIds)
         .order('created_at', { ascending: false })
         .limit(Math.max(30, convIds.length * 5));
@@ -916,6 +1334,27 @@ export const messagingService = {
           const myLastRead = lastReadMap.get(cid) ?? 0;
           if (String(msg.sender_id) !== currentUserId && msgMs > myLastRead && !msg.deleted_at) {
             unreadCountByConv.set(cid, (unreadCountByConv.get(cid) ?? 0) + 1);
+          }
+        }
+      }
+
+      const latestNonTextIds = Array.from(latestMsgByConv.values())
+        .filter((m) => !m.deleted_at && m.message_type !== 'text')
+        .map((m) => String(m.id));
+
+      const latestAttMap = new Map<string, Record<string, unknown>>();
+      if (latestNonTextIds.length > 0) {
+        const { data: attPreviews } = await client
+          .from('message_attachments')
+          .select('message_id, original_filename, duration_ms')
+          .in('message_id', latestNonTextIds);
+
+        if (attPreviews) {
+          for (const a of attPreviews as Record<string, unknown>[]) {
+            const mid = String(a.message_id ?? '');
+            if (mid && !latestAttMap.has(mid)) {
+              latestAttMap.set(mid, a);
+            }
           }
         }
       }
@@ -942,6 +1381,7 @@ export const messagingService = {
             .toUpperCase() || 'QI';
 
         const lastMsg = latestMsgByConv.get(cid);
+        const lastMsgAtt = lastMsg ? latestAttMap.get(String(lastMsg.id)) : undefined;
         const lastMessageAt =
           (lastMsg ? parseTimestampMs(lastMsg.created_at) : null) ??
           parseTimestampMs(c.last_message_at) ??
@@ -959,7 +1399,7 @@ export const messagingService = {
           isPinned: false,
           isMuted: false,
           isLocked: false,
-          lastMessageText: lastMsg ? formatMessagePreview(lastMsg) : '',
+          lastMessageText: lastMsg ? formatMessagePreview(lastMsg, lastMsgAtt) : '',
           lastMessageAt,
           lastMessageSenderId: String(lastMsg?.sender_id ?? c.created_by ?? currentUserId),
         };

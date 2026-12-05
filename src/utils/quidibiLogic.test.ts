@@ -34,11 +34,23 @@ import {
   deriveMessageStatus,
   DEVICE_DELIVERY_MIN_DELTA_MS,
   generateClientMessageId,
+  mapDatabaseMessage,
   mapMessagingRpcError,
   mergeIncomingMessage,
+  MESSAGE_ATTACHMENT_SELECT_COLUMNS,
   MESSAGE_SELECT_COLUMNS,
   messagingService,
 } from '../services/messagingService';
+import {
+  buildChatMediaStoragePath,
+  computeWaveformPeaks,
+  formatFileSize,
+  sanitizeStorageFileName,
+  selectSupportedVoiceRecorderMimeType,
+  stripMimeParameters,
+  validateChatAttachmentFile,
+} from './mediaValidation';
+import { CHAT_MEDIA_BUCKET, formatChatMediaStorageError } from '../services/mediaService';
 import { contactService, mapRemoteProfile, sanitizeSearchToken } from '../services/contactService';
 import type { Session, User } from '@supabase/supabase-js';
 import type { ChatMessage, Conversation, UserProfile } from '../types/quidibi';
@@ -1729,11 +1741,460 @@ test('rollbackFailedOptimisticMessage removes ghost message and restores previou
   assert.equal(rolledEmpty.conversations[0].lastMessageAt, 500);
 });
 
+test('mediaValidation helpers strip MIME params, sanitize filenames, format sizes, and probe codecs', () => {
+  assert.equal(stripMimeParameters('audio/webm;codecs=opus'), 'audio/webm');
+  assert.equal(stripMimeParameters('VIDEO/MP4; codecs="avc1"'), 'video/mp4');
+  assert.equal(
+    sanitizeStorageFileName('Rapport Financier (2026) éà!.PDF', 'pdf'),
+    'Rapport_Financier_2026_ea.pdf'
+  );
+  assert.equal(
+    buildChatMediaStoragePath({
+      conversationId: 'conv-1',
+      senderId: 'user-1',
+      clientMessageId: 'msg-1',
+      fileName: '../../tricky name.docx',
+      fallbackExtension: 'docx',
+    }),
+    'conv-1/user-1/msg-1_tricky_name.docx'
+  );
+  assert.equal(formatFileSize(512), '512 o');
+  assert.equal(formatFileSize(2048), '2 Ko');
+  assert.equal(formatFileSize(1_572_864), '1,5 Mo');
 
+  const picked = selectSupportedVoiceRecorderMimeType(
+    (mime) => mime === 'audio/mp4;codecs=mp4a.40.2' || mime === 'audio/mp4'
+  );
+  assert.deepEqual(picked, {
+    recorderMimeType: 'audio/mp4;codecs=mp4a.40.2',
+    storageMimeType: 'audio/mp4',
+    extension: 'm4a',
+  });
+  assert.equal(selectSupportedVoiceRecorderMimeType(() => false), null);
 
+  const peaks = computeWaveformPeaks([10, 95, 5, 60], 2);
+  assert.deepEqual(peaks, [95, 60]);
+});
 
+test('validateChatAttachmentFile enforces allowlist, magic bytes, and blocks dangerous executables', async () => {
+  // 1. Valid PNG header
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]).buffer;
+  const validPng = await validateChatAttachmentFile(
+    new Blob([pngBytes], { type: 'image/png' }),
+    { name: 'photo.png' }
+  );
+  assert.equal(validPng.valid, true);
+  assert.equal(validPng.kind, 'image');
+  assert.equal(validPng.messageType, 'image');
 
+  // 2. Valid PDF header
+  const pdfBytes = new TextEncoder().encode('%PDF-1.7\n1 0 obj\n').buffer;
+  const validPdf = await validateChatAttachmentFile(
+    new Blob([pdfBytes], { type: 'application/pdf' }),
+    { name: 'contrat.pdf' }
+  );
+  assert.equal(validPdf.valid, true);
+  assert.equal(validPdf.kind, 'pdf');
+  assert.equal(validPdf.messageType, 'file');
 
+  // 3. Valid DOCX / ZIP container (PK\x03\x04)
+  const zipBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]).buffer;
+  const validDocx = await validateChatAttachmentFile(
+    new Blob([zipBytes], {
+      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    }),
+    { name: 'notes.docx' }
+  );
+  assert.equal(validDocx.valid, true);
+  assert.equal(validDocx.kind, 'document');
+  assert.equal(validDocx.messageType, 'file');
 
+  // 4. Valid UTF-8 TXT
+  const txtBytes = new TextEncoder().encode('Compte rendu Kinshasa').buffer;
+  const validTxt = await validateChatAttachmentFile(
+    new Blob([txtBytes], { type: 'text/plain' }),
+    { name: 'notes.txt' }
+  );
+  assert.equal(validTxt.valid, true);
+  assert.equal(validTxt.kind, 'document');
 
+  // 5. Voice WebM recording with codecs parameter
+  const webmBytes = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42]).buffer;
+  const validVoice = await validateChatAttachmentFile(
+    new Blob([webmBytes], { type: 'audio/webm;codecs=opus' }),
+    { name: 'vocal_test.webm', forceVoice: true }
+  );
+  assert.equal(validVoice.valid, true);
+  assert.equal(validVoice.kind, 'voice');
+  assert.equal(validVoice.mimeType, 'audio/webm');
+  assert.equal(validVoice.messageType, 'voice');
 
+  // 6. Block dangerous extensions (.apk, .exe, .html, .svg, .sh, .js)
+  for (const name of ['app.apk', 'setup.exe', 'page.html', 'vec.svg', 'run.sh', 'script.js']) {
+    const res = await validateChatAttachmentFile(new Blob([pngBytes]), { name });
+    assert.equal(res.valid, false, `Expected ${name} to be rejected`);
+  }
+
+  // 7. Block spoofed executable magic bytes renamed as .png, .pdf, or .txt
+  const mzBytes = new Uint8Array([0x4d, 0x5a, 0x90, 0x00, 0x03]).buffer;
+  const spoofedMz = await validateChatAttachmentFile(
+    new Blob([mzBytes], { type: 'image/png' }),
+    { name: 'fake.png' }
+  );
+  assert.equal(spoofedMz.valid, false);
+  assert.match(spoofedMz.error ?? '', /MZ/i);
+
+  const elfBytes = new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 0x02]).buffer;
+  const spoofedElf = await validateChatAttachmentFile(
+    new Blob([elfBytes], { type: 'application/pdf' }),
+    { name: 'fake.pdf' }
+  );
+  assert.equal(spoofedElf.valid, false);
+  assert.match(spoofedElf.error ?? '', /ELF/i);
+
+  const shebangBytes = new TextEncoder().encode('#!/bin/sh\nrm -rf /\n').buffer;
+  const spoofedShebang = await validateChatAttachmentFile(
+    new Blob([shebangBytes], { type: 'text/plain' }),
+    { name: 'innocent.txt' }
+  );
+  assert.equal(spoofedShebang.valid, false);
+  assert.match(spoofedShebang.error ?? '', /Script/i);
+
+  const htmlSpoofBytes = new TextEncoder().encode('<script>alert(1)</script>').buffer;
+  const spoofedHtml = await validateChatAttachmentFile(
+    new Blob([htmlSpoofBytes], { type: 'text/plain' }),
+    { name: 'payload.txt' }
+  );
+  assert.equal(spoofedHtml.valid, false);
+  assert.match(spoofedHtml.error ?? '', /HTML|SVG/i);
+});
+
+test('sendMediaMessage executes strict upload -> message -> attachment order and cleans orphan storage on failure', async () => {
+  const convId = '11111111-1111-4111-8111-111111111111';
+  const senderId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const clientMsgId = '66666666-6666-4666-8666-666666666666';
+  const msgId = '77777777-7777-4777-8777-777777777777';
+  const pdfBytes = new TextEncoder().encode('%PDF-1.7\n%ok\n').buffer;
+  const pdfFile = new Blob([pdfBytes], { type: 'application/pdf' });
+
+  // Case 1: Strict sequence succeeds & never calls getPublicUrl
+  const ops: string[] = [];
+  let insertedAttachmentPayload: Record<string, unknown> | null = null;
+  let usedPublicUrl = false;
+
+  const successClient = {
+    auth: {
+      getSession: async () => ({
+        data: {
+          session: {
+            access_token: 'jwt',
+            expires_at: Math.floor(Date.now() / 1000) + 3600,
+            user: { id: senderId },
+          },
+        },
+        error: null,
+      }),
+      refreshSession: async () => ({ data: { session: null }, error: null }),
+    },
+    storage: {
+      from: (bucket: string) => {
+        assert.equal(bucket, CHAT_MEDIA_BUCKET);
+        return {
+          upload: async (path: string, body: unknown, opts: { contentType?: string }) => {
+            ops.push('1:storage_upload');
+            assert.equal(body instanceof ArrayBuffer, true);
+            assert.equal(opts.contentType, 'application/pdf');
+            return { data: { path }, error: null };
+          },
+          createSignedUrl: async (path: string) => ({
+            data: { signedUrl: `https://signed.example/${path}` },
+            error: null,
+          }),
+          getPublicUrl: () => {
+            usedPublicUrl = true;
+            throw new Error('getPublicUrl must NEVER be used for private chat media');
+          },
+          remove: async () => ({ data: [], error: null }),
+        };
+      },
+    },
+    from: (table: string) => {
+      if (table === 'messages') {
+        return {
+          insert: (payload: Record<string, unknown>) => {
+            ops.push('2:messages_insert');
+            assert.equal(payload.message_type, 'file');
+            assert.equal(payload.client_message_id, clientMsgId);
+            assert.equal(payload.encryption_version, 0);
+            assert.equal(payload.body, null);
+            return {
+              select: () => ({
+                single: async () => ({
+                  data: {
+                    id: msgId,
+                    conversation_id: convId,
+                    sender_id: senderId,
+                    message_type: 'file',
+                    client_message_id: clientMsgId,
+                    reply_to_message_id: null,
+                    body: null,
+                    ciphertext: null,
+                    encryption_nonce: null,
+                    encryption_version: 0,
+                    created_at: '2026-12-05T08:00:00.000Z',
+                    edited_at: null,
+                    deleted_at: null,
+                  },
+                  error: null,
+                }),
+              }),
+            };
+          },
+        };
+      }
+      if (table === 'message_attachments') {
+        return {
+          insert: (payload: Record<string, unknown>) => {
+            ops.push('3:message_attachments_insert');
+            insertedAttachmentPayload = payload;
+            return {
+              select: (cols: string) => {
+                assert.equal(cols, MESSAGE_ATTACHMENT_SELECT_COLUMNS);
+                return {
+                  single: async () => ({
+                    data: {
+                      id: '88888888-8888-4888-8888-888888888888',
+                      ...payload,
+                      created_at: '2026-12-05T08:00:00.100Z',
+                    },
+                    error: null,
+                  }),
+                };
+              },
+            };
+          },
+        };
+      }
+      throw new Error(`Unexpected table ${table}`);
+    },
+  };
+
+  const okRes = await messagingService.sendMediaMessage(
+    {
+      conversationId: convId,
+      senderId,
+      file: pdfFile,
+      originalFilename: 'Contrat_QuidIbi.pdf',
+      clientMessageId: clientMsgId,
+      prebufferedBytes: pdfBytes,
+    },
+    {
+      client: successClient as unknown as NonNullable<
+        Parameters<typeof messagingService.sendMediaMessage>[1]
+      >['client'],
+    }
+  );
+
+  assert.equal(okRes.error, undefined);
+  assert.equal(usedPublicUrl, false);
+  assert.deepEqual(ops, [
+    '1:storage_upload',
+    '2:messages_insert',
+    '3:message_attachments_insert',
+  ]);
+  assert.equal(insertedAttachmentPayload?.['message_id'], msgId);
+  assert.equal(insertedAttachmentPayload?.['original_filename'], 'Contrat_QuidIbi.pdf');
+  assert.equal(insertedAttachmentPayload?.['mime_type'], 'application/pdf');
+  assert.equal(okRes.message?.attachment?.type, 'pdf');
+  assert.match(okRes.message?.attachment?.signedUrl ?? '', /^https:\/\/signed\.example\//);
+
+  // Case 2: If step 3 (message_attachments insert) fails, orphan Storage file is removed
+  const cleanedUpPaths: string[] = [];
+  const step3FailClient = {
+    from: (table: string) => {
+      if (table === 'messages') {
+        return {
+          insert: () => ({
+            select: () => ({
+              single: async () => ({
+                data: {
+                  id: msgId,
+                  conversation_id: convId,
+                  sender_id: senderId,
+                  message_type: 'image',
+                  client_message_id: clientMsgId,
+                  reply_to_message_id: null,
+                  body: null,
+                  ciphertext: null,
+                  encryption_nonce: null,
+                  encryption_version: 0,
+                  created_at: '2026-12-05T08:00:00.000Z',
+                  edited_at: null,
+                  deleted_at: null,
+                },
+                error: null,
+              }),
+            }),
+          }),
+        };
+      }
+      return {
+        insert: () => ({
+          select: () => ({
+            single: async () => ({
+              data: null,
+              error: { code: '42501', message: 'rls violation on message_attachments' },
+            }),
+          }),
+        }),
+      };
+    },
+  };
+
+  const failRes = await messagingService.sendMediaMessage(
+    {
+      conversationId: convId,
+      senderId,
+      file: pdfFile,
+      originalFilename: 'Contrat.pdf',
+      clientMessageId: clientMsgId,
+    },
+    {
+      client: step3FailClient as unknown as NonNullable<
+        Parameters<typeof messagingService.sendMediaMessage>[1]
+      >['client'],
+      uploadMedia: async () => ({
+        ok: true,
+        storagePath: `${convId}/${senderId}/${clientMsgId}_Contrat.pdf`,
+        mimeType: 'application/pdf',
+        originalFilename: 'Contrat.pdf',
+        byteSize: pdfBytes.byteLength,
+        extension: 'pdf',
+        kind: 'pdf',
+        messageType: 'file',
+        signedUrl: 'https://signed.example/tmp',
+      }),
+      removeMedia: async (path: string) => {
+        cleanedUpPaths.push(path);
+        return { ok: true };
+      },
+    }
+  );
+
+  assert.equal(failRes.message, undefined);
+  assert.match(failRes.error ?? '', /rls violation/i);
+  assert.deepEqual(cleanedUpPaths, [`${convId}/${senderId}/${clientMsgId}_Contrat.pdf`]);
+  assert.match(
+    formatChatMediaStorageError({ statusCode: '413', message: 'Payload too large' }),
+    /413/
+  );
+});
+
+test('fetchMessages hydrates message_attachments with signed private URLs and mergeIncomingMessage preserves signedUrl', async () => {
+  const convId = '11111111-1111-4111-8111-111111111111';
+  const me = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const peer = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const voicePath = `${convId}/${peer}/cmsg1_vocal.webm`;
+
+  const fetchClient = {
+    from: (table: string) => {
+      if (table === 'messages') {
+        return {
+          select: () => ({
+            eq: () => ({
+              order: () => ({
+                limit: async () => ({
+                  data: [
+                    {
+                      id: 'msg-voice-1',
+                      conversation_id: convId,
+                      sender_id: peer,
+                      message_type: 'voice',
+                      client_message_id: 'cmsg-1',
+                      reply_to_message_id: null,
+                      body: null,
+                      ciphertext: null,
+                      encryption_nonce: null,
+                      encryption_version: 0,
+                      created_at: '2026-12-05T09:00:00.000Z',
+                      edited_at: null,
+                      deleted_at: null,
+                    },
+                  ],
+                  error: null,
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'message_receipts') {
+        return {
+          select: () => ({
+            in: async () => ({ data: [], error: null }),
+          }),
+        };
+      }
+      if (table === 'message_attachments') {
+        return {
+          select: (cols: string) => {
+            assert.equal(cols, MESSAGE_ATTACHMENT_SELECT_COLUMNS);
+            return {
+              in: async () => ({
+                data: [
+                  {
+                    id: 'att-voice-1',
+                    message_id: 'msg-voice-1',
+                    storage_path: voicePath,
+                    mime_type: 'audio/webm',
+                    original_filename: 'vocal.webm',
+                    byte_size: 18400,
+                    duration_ms: 4200,
+                    width: null,
+                    height: null,
+                    created_at: '2026-12-05T09:00:00.100Z',
+                  },
+                ],
+                error: null,
+              }),
+            };
+          },
+        };
+      }
+      throw new Error(`Unexpected table ${table}`);
+    },
+  };
+
+  const res = await messagingService.fetchMessages(convId, me, null, 20, {
+    client: fetchClient as unknown as NonNullable<
+      Parameters<typeof messagingService.fetchMessages>[4]
+    >['client'],
+    signUrls: async (paths) =>
+      new Map(paths.map((p) => [p, `https://signed.example/${p}?token=ok`])),
+  });
+
+  assert.equal(res.messages.length, 1);
+  const voiceMsg = res.messages[0];
+  assert.equal(voiceMsg.messageType, 'voice');
+  assert.equal(voiceMsg.voiceNote?.durationSec, 4);
+  assert.equal(voiceMsg.voiceNote?.byteSize, 18400);
+  assert.equal(voiceMsg.voiceNote?.signedUrl, `https://signed.example/${voicePath}?token=ok`);
+
+  // Realtime INSERT arrives initially without attachments, then UPDATE with hydrated attachments
+  const realtimeInitial = mapDatabaseMessage(
+    {
+      id: 'msg-voice-1',
+      conversation_id: convId,
+      sender_id: peer,
+      message_type: 'voice',
+      client_message_id: 'cmsg-1',
+      body: null,
+      created_at: '2026-12-05T09:00:00.000Z',
+    },
+    [],
+    me
+  );
+  const merged = mergeIncomingMessage([voiceMsg], realtimeInitial);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].voiceNote?.signedUrl, `https://signed.example/${voicePath}?token=ok`);
+});

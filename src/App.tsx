@@ -45,6 +45,7 @@ import {
   type OutgoingContactRequest,
 } from './services/contactService';
 import {
+  formatChatMessagePreview,
   isQuietHoursActive,
   isUuid,
   rollbackFailedOptimisticMessage,
@@ -56,6 +57,7 @@ import { QINavigationBar } from './components/ui/QINavigationBar';
 import { QIStatusViewer } from './components/ui/QIStatusViewer';
 import { QIToast, type ToastItem } from './components/ui/QIToast';
 import { AuthFlowScreens } from './screens/AuthFlowScreens';
+import { type MediaDraftPayload } from './components/ui/QIChatInput';
 import { ChatRoomView, DiscussionsListView } from './screens/DiscussionsScreens';
 import { ActiveCallOverlay, CallDetailView, CallsListView } from './screens/CallsScreens';
 import { StatusesListView } from './screens/StatusesScreens';
@@ -146,6 +148,7 @@ export default function App() {
   const [isLoadingMoreMessages, setIsLoadingMoreMessages] = useState(false);
   const [acceptedContactIds, setAcceptedContactIds] = useState<string[]>([]);
   const [outgoingRequests, setOutgoingRequests] = useState<OutgoingContactRequest[]>([]);
+  const [isSendingByConv, setIsSendingByConv] = useState<Record<string, boolean>>({});
 
   const settingsRef = useRef<UserSettings>(store.settings);
   settingsRef.current = store.settings;
@@ -154,6 +157,18 @@ export default function App() {
   const isAuthTransitionRef = useRef<boolean>(false);
   const pendingProfileSyncRef = useRef(pendingProfileSync);
   pendingProfileSyncRef.current = pendingProfileSync;
+  const failedMediaRetryRef = useRef<
+    Map<
+      string,
+      {
+        convId: string;
+        text: string;
+        media: MediaDraftPayload;
+        replyToId?: string;
+        localPreviewUrl?: string;
+      }
+    >
+  >(new Map());
 
   const refreshRemoteContactsAndConversations = async (userId: string) => {
     const [contactState, convsRes] = await Promise.all([
@@ -539,7 +554,7 @@ export default function App() {
                 c.id === convId
                   ? {
                       ...c,
-                      lastMessageText: newMsg.deletedAt ? 'Message supprimé' : newMsg.text,
+                      lastMessageText: formatChatMessagePreview(newMsg),
                       lastMessageAt: newMsg.createdAt,
                       lastMessageSenderId: newMsg.senderId,
                     }
@@ -560,12 +575,24 @@ export default function App() {
           if (!active) return;
           setStore((prev) => {
             const currentList = prev.messages[convId] ?? [];
+            const nextList = mergeIncomingMessage(currentList, updatedMsg);
             return {
               ...prev,
               messages: {
                 ...prev.messages,
-                [convId]: mergeIncomingMessage(currentList, updatedMsg),
+                [convId]: nextList,
               },
+              conversations: prev.conversations.map((c) => {
+                if (c.id !== convId) return c;
+                const last = nextList[nextList.length - 1];
+                if (last && last.id === updatedMsg.id) {
+                  return {
+                    ...c,
+                    lastMessageText: formatChatMessagePreview(last),
+                  };
+                }
+                return c;
+              }),
             };
           });
         },
@@ -727,19 +754,79 @@ export default function App() {
     convId: string,
     payload: {
       text: string;
-      attachment?: MessageAttachment;
-      voiceDurationSec?: number;
+      media?: MediaDraftPayload;
       replyToId?: string;
+      retryClientMessageId?: string;
     }
   ) => {
+    const media = payload.media;
     const now = Date.now();
-    const clientMessageId = generateClientMessageId();
+    const clientMessageId = payload.retryClientMessageId ?? generateClientMessageId();
     const tempId = `temp_${clientMessageId}`;
-    const messageType = payload.voiceDurationSec
-      ? 'voice'
-      : payload.attachment
-      ? payload.attachment.type
+    const messageType = media
+      ? media.kind === 'voice'
+        ? 'voice'
+        : media.kind === 'image'
+        ? 'image'
+        : media.kind === 'video'
+        ? 'video'
+        : 'file'
       : 'text';
+
+    const canRemoteSend =
+      store.isAuthenticated && isUuid(store.currentUser.id) && isUuid(convId);
+
+    const existingRetry = payload.retryClientMessageId
+      ? failedMediaRetryRef.current.get(payload.retryClientMessageId)
+      : undefined;
+
+    const localPreviewUrl =
+      existingRetry?.localPreviewUrl ??
+      (media &&
+      (media.kind === 'image' || media.kind === 'video' || media.kind === 'voice') &&
+      typeof URL !== 'undefined' &&
+      typeof URL.createObjectURL === 'function'
+        ? URL.createObjectURL(media.file)
+        : undefined);
+
+    const optimisticAttachment: MessageAttachment | undefined =
+      media && media.kind !== 'voice'
+        ? {
+            id: `att_${clientMessageId}`,
+            type: media.kind,
+            title: media.originalFilename,
+            originalFilename: media.originalFilename,
+            extension: media.extension,
+            mimeType: media.mimeType,
+            byteSize: media.byteSize,
+            durationMs: media.durationMs,
+            durationSec:
+              media.durationMs !== undefined
+                ? Math.max(1, Math.round(media.durationMs / 1000))
+                : undefined,
+            width: media.width,
+            height: media.height,
+            localPreviewUrl: localPreviewUrl ?? null,
+          }
+        : undefined;
+
+    const optimisticVoiceNote =
+      media && media.kind === 'voice'
+        ? {
+            durationSec:
+              media.durationMs !== undefined
+                ? Math.max(1, Math.round(media.durationMs / 1000))
+                : 1,
+            durationMs: media.durationMs,
+            waveform:
+              media.waveform && media.waveform.length > 0
+                ? media.waveform
+                : [30, 62, 48, 84, 55, 90, 42, 74, 50, 66, 38, 80, 44, 58],
+            mimeType: media.mimeType,
+            byteSize: media.byteSize,
+            localPreviewUrl: localPreviewUrl ?? null,
+          }
+        : undefined;
 
     const newMsg: ChatMessage = {
       id: tempId,
@@ -751,21 +838,14 @@ export default function App() {
       clientMessageId,
       messageType,
       replyToId: payload.replyToId,
-      attachment: payload.attachment,
-      voiceNote: payload.voiceDurationSec
-        ? {
-            durationSec: payload.voiceDurationSec,
-            waveform: [30, 62, 48, 84, 55, 90, 42, 74, 50, 66, 38, 80, 44, 58],
-          }
-        : undefined,
+      attachment: optimisticAttachment,
+      voiceNote: optimisticVoiceNote,
+      transferState: canRemoteSend && media ? 'uploading' : 'ready',
+      uploadProgress: canRemoteSend && media ? 10 : undefined,
       reactions: [],
     };
 
-    const previewText = payload.voiceDurationSec
-      ? `Message vocal · 0:${String(payload.voiceDurationSec).padStart(2, '0')}`
-      : payload.attachment && !payload.text
-      ? `📎 ${payload.attachment.title}`
-      : payload.text;
+    const previewText = formatChatMessagePreview(newMsg);
 
     const targetConv = store.conversations.find((c) => c.id === convId);
     const previousPreview: ConversationPreviewSnapshot | null = targetConv
@@ -776,98 +856,209 @@ export default function App() {
         }
       : null;
 
-    // Optimistic append
-    setStore((prev) => ({
-      ...prev,
-      drafts: { ...prev.drafts, [convId]: '' },
-      messages: {
-        ...prev.messages,
-        [convId]: [...(prev.messages[convId] ?? []), newMsg],
-      },
-      conversations: prev.conversations.map((c) =>
-        c.id === convId
-          ? {
-              ...c,
-              lastMessageText: previewText,
-              lastMessageAt: now,
-              lastMessageSenderId: prev.currentUser.id,
-            }
-          : c
-      ),
-    }));
+    // Optimistic append or retry state reset
+    setStore((prev) => {
+      const currList = prev.messages[convId] ?? [];
+      const existingIdx = currList.findIndex(
+        (m) => m.id === tempId || m.clientMessageId === clientMessageId
+      );
+      const nextList =
+        existingIdx >= 0
+          ? currList.map((m, idx) =>
+              idx === existingIdx
+                ? {
+                    ...m,
+                    status: 'sending' as const,
+                    transferState: (canRemoteSend && media ? 'uploading' : 'ready') as ChatMessage['transferState'],
+                    uploadProgress: canRemoteSend && media ? 10 : undefined,
+                    uploadError: undefined,
+                  }
+                : m
+            )
+          : [...currList, newMsg];
 
-    // If connected to Supabase Auth, send real message with idempotent client_message_id
-    if (store.isAuthenticated && isUuid(store.currentUser.id) && isUuid(convId)) {
-      const res = await messagingService.sendMessage({
-        conversationId: convId,
-        senderId: store.currentUser.id,
-        text: payload.text,
-        clientMessageId,
-        replyToMessageId: payload.replyToId,
-        messageType,
-      });
-
-      if (res.message) {
-        const confirmedMsg = res.message;
-        setStore((prev) => ({
-          ...prev,
-          messages: {
-            ...prev.messages,
-            [convId]: mergeIncomingMessage(prev.messages[convId] ?? [], confirmedMsg),
-          },
-          conversations: prev.conversations.map((c) =>
-            c.id === convId
-              ? {
-                  ...c,
-                  lastMessageText: confirmedMsg.deletedAt ? 'Message supprimé' : confirmedMsg.text,
-                  lastMessageAt: confirmedMsg.createdAt,
-                  lastMessageSenderId: confirmedMsg.senderId,
-                }
-              : c
-          ),
-        }));
-      } else {
-        setStore((prev) => {
-          const rolledBack = rollbackFailedOptimisticMessage({
-            conversations: prev.conversations,
-            messagesByConv: prev.messages,
-            convId,
-            tempId,
-            optimisticPreviewText: previewText,
-            optimisticTimestamp: now,
-            fallbackPreview: previousPreview,
-          });
-          return {
-            ...prev,
-            conversations: rolledBack.conversations,
-            messages: rolledBack.messagesByConv,
-          };
-        });
-        showToast(res.error ?? 'Échec d’envoi du message sur Supabase.', 'warning');
-      }
-    } else if (!store.isAuthenticated) {
-      // Local demo mode without active session
-      setStore((prev) => ({
+      return {
         ...prev,
+        drafts: payload.retryClientMessageId
+          ? prev.drafts
+          : { ...prev.drafts, [convId]: '' },
         messages: {
           ...prev.messages,
-          [convId]: (prev.messages[convId] ?? []).map((m) =>
-            m.id === tempId ? { ...m, status: 'sent' } : m
-          ),
+          [convId]: nextList,
         },
-      }));
+        conversations: prev.conversations.map((c) =>
+          c.id === convId
+            ? {
+                ...c,
+                lastMessageText: previewText,
+                lastMessageAt: now,
+                lastMessageSenderId: prev.currentUser.id,
+              }
+            : c
+        ),
+      };
+    });
+
+    if (canRemoteSend) {
+      setIsSendingByConv((prev) => ({ ...prev, [convId]: true }));
+      try {
+        if (media) {
+          const res = await messagingService.sendMediaMessage({
+            conversationId: convId,
+            senderId: store.currentUser.id,
+            file: media.file,
+            originalFilename: media.originalFilename,
+            text: payload.text,
+            clientMessageId,
+            replyToMessageId: payload.replyToId,
+            forceVoice: media.kind === 'voice',
+            prebufferedBytes: media.prebufferedBytes,
+            durationMs: media.durationMs,
+            width: media.width,
+            height: media.height,
+            waveform: media.waveform,
+            onProgress: (percent) => {
+              setStore((prev) => ({
+                ...prev,
+                messages: {
+                  ...prev.messages,
+                  [convId]: (prev.messages[convId] ?? []).map((m) =>
+                    m.id === tempId || m.clientMessageId === clientMessageId
+                      ? { ...m, uploadProgress: percent }
+                      : m
+                  ),
+                },
+              }));
+            },
+          });
+
+          if (res.message) {
+            failedMediaRetryRef.current.delete(clientMessageId);
+            const confirmedMsg = res.message;
+            setStore((prev) => ({
+              ...prev,
+              messages: {
+                ...prev.messages,
+                [convId]: mergeIncomingMessage(prev.messages[convId] ?? [], confirmedMsg),
+              },
+              conversations: prev.conversations.map((c) =>
+                c.id === convId
+                  ? {
+                      ...c,
+                      lastMessageText: formatChatMessagePreview(confirmedMsg),
+                      lastMessageAt: confirmedMsg.createdAt,
+                      lastMessageSenderId: confirmedMsg.senderId,
+                    }
+                  : c
+              ),
+            }));
+          } else {
+            failedMediaRetryRef.current.set(clientMessageId, {
+              convId,
+              text: payload.text,
+              media,
+              replyToId: payload.replyToId,
+              localPreviewUrl,
+            });
+            const errMsg = res.error ?? 'Échec d’envoi de la pièce jointe.';
+            setStore((prev) => ({
+              ...prev,
+              messages: {
+                ...prev.messages,
+                [convId]: (prev.messages[convId] ?? []).map((m) =>
+                  m.id === tempId || m.clientMessageId === clientMessageId
+                    ? {
+                        ...m,
+                        transferState: 'failed',
+                        uploadProgress: undefined,
+                        uploadError: errMsg,
+                      }
+                    : m
+                ),
+              },
+            }));
+            showToast(errMsg, 'warning');
+          }
+          return;
+        }
+
+        const res = await messagingService.sendMessage({
+          conversationId: convId,
+          senderId: store.currentUser.id,
+          text: payload.text,
+          clientMessageId,
+          replyToMessageId: payload.replyToId,
+          messageType,
+        });
+
+        if (res.message) {
+          const confirmedMsg = res.message;
+          setStore((prev) => ({
+            ...prev,
+            messages: {
+              ...prev.messages,
+              [convId]: mergeIncomingMessage(prev.messages[convId] ?? [], confirmedMsg),
+            },
+            conversations: prev.conversations.map((c) =>
+              c.id === convId
+                ? {
+                    ...c,
+                    lastMessageText: formatChatMessagePreview(confirmedMsg),
+                    lastMessageAt: confirmedMsg.createdAt,
+                    lastMessageSenderId: confirmedMsg.senderId,
+                  }
+                : c
+            ),
+          }));
+        } else {
+          setStore((prev) => {
+            const rolledBack = rollbackFailedOptimisticMessage({
+              conversations: prev.conversations,
+              messagesByConv: prev.messages,
+              convId,
+              tempId,
+              optimisticPreviewText: previewText,
+              optimisticTimestamp: now,
+              fallbackPreview: previousPreview,
+            });
+            return {
+              ...prev,
+              conversations: rolledBack.conversations,
+              messages: rolledBack.messagesByConv,
+            };
+          });
+          showToast(res.error ?? 'Échec d’envoi du message sur Supabase.', 'warning');
+        }
+      } finally {
+        setIsSendingByConv((prev) => ({ ...prev, [convId]: false }));
+      }
     } else {
-      // Authenticated session with non-UUID conversation (e.g. local group prototype): keep local state
+      // Local demo mode or non-UUID prototype conversation
       setStore((prev) => ({
         ...prev,
         messages: {
           ...prev.messages,
           [convId]: (prev.messages[convId] ?? []).map((m) =>
-            m.id === tempId ? { ...m, status: 'sent' } : m
+            m.id === tempId ? { ...m, status: 'sent', transferState: 'ready' } : m
           ),
         },
       }));
     }
+  };
+
+  const handleRetrySendMessage = (message: ChatMessage) => {
+    if (!message.clientMessageId) return;
+    const retryPayload = failedMediaRetryRef.current.get(message.clientMessageId);
+    if (!retryPayload) {
+      showToast('Sélectionne à nouveau le fichier à envoyer.', 'warning');
+      return;
+    }
+    void handleSendMessage(retryPayload.convId, {
+      text: retryPayload.text,
+      media: retryPayload.media,
+      replyToId: retryPayload.replyToId,
+      retryClientMessageId: message.clientMessageId,
+    });
   };
 
   const handleLoadMoreMessages = async () => {
@@ -1707,10 +1898,18 @@ export default function App() {
               }
               onBack={() => setMobileDetailOpen(false)}
               onSendMessage={(payload) => handleSendMessage(activeConversation.id, payload)}
+              onRetrySendMessage={handleRetrySendMessage}
+              isSendingMessage={Boolean(isSendingByConv[activeConversation.id])}
               onReactMessage={(msgId, emoji) =>
                 handleReactMessage(activeConversation.id, msgId, emoji)
               }
               onDeleteMessage={(msgId) => {
+                const target = (store.messages[activeConversation.id] ?? []).find(
+                  (m) => m.id === msgId
+                );
+                if (target?.clientMessageId) {
+                  failedMediaRetryRef.current.delete(target.clientMessageId);
+                }
                 setStore((prev) => ({
                   ...prev,
                   messages: {

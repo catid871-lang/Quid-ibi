@@ -21,9 +21,12 @@ export interface ConversationPreviewSnapshot {
 export function formatChatMessagePreview(msg: ChatMessage): string {
   if (msg.deletedAt) return 'Message supprimé';
   if (msg.voiceNote) {
-    return `Message vocal · 0:${String(msg.voiceNote.durationSec).padStart(2, '0')}`;
+    return `Message vocal · ${formatCallDuration(msg.voiceNote.durationSec)}`;
   }
   if (msg.attachment && !msg.text) {
+    if (msg.attachment.type === 'image') return `📷 ${msg.attachment.title}`;
+    if (msg.attachment.type === 'video') return `🎬 ${msg.attachment.title}`;
+    if (msg.attachment.type === 'pdf') return `📄 ${msg.attachment.title}`;
     return `📎 ${msg.attachment.title}`;
   }
   return msg.text;
