@@ -4,22 +4,25 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - 'app/**'
-      - '*.gradle.kts'
-      - 'gradle.properties'
-      - 'gradle/wrapper/**'
+      - 'Quid-ibi-main/app/**'
+      - 'Quid-ibi-main/*.gradle.kts'
+      - 'Quid-ibi-main/gradle.properties'
+      - 'Quid-ibi-main/gradle/wrapper/**'
       - '.github/workflows/android.yml'
   pull_request:
     paths:
-      - 'app/**'
-      - '*.gradle.kts'
-      - 'gradle.properties'
-      - 'gradle/wrapper/**'
+      - 'Quid-ibi-main/app/**'
+      - 'Quid-ibi-main/*.gradle.kts'
+      - 'Quid-ibi-main/gradle.properties'
+      - 'Quid-ibi-main/gradle/wrapper/**'
       - '.github/workflows/android.yml'
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Quid-ibi-main
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -35,9 +38,25 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
 
       - name: Ensure gradlew is executable
         run: chmod +x ./gradlew
+
+      - name: Ensure Firebase google-services.json is available
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -f "app/google-services.json" ]; then
+            echo "google-services.json détecté dans Quid-ibi-main/app/."
+          elif [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            echo "google-services.json injecté depuis le secret GitHub Actions GOOGLE_SERVICES_JSON."
+          else
+            echo "::error::Quid-ibi-main/app/google-services.json est absent (ignoré par Git). Configurez le secret GitHub Actions GOOGLE_SERVICES_JSON pour la compilation CI."
+            exit 1
+          fi
 
       - name: Build debug APK
         env:
@@ -46,7 +65,7 @@ jobs:
           if [ -n "$SUPABASE_PUBLISHABLE_KEY" ]; then
             ./gradlew :app:assembleDebug -PSUPABASE_PUBLISHABLE_KEY="$SUPABASE_PUBLISHABLE_KEY" --no-daemon
           else
-            echo "::warning::Secret SUPABASE_PUBLISHABLE_KEY non défini ; aucune clé fictive injectée (utilisation de la valeur par défaut Gradle)."
+            echo "::warning::Secret SUPABASE_PUBLISHABLE_KEY non défini ; aucune clé fictive injectée, utilisation du repli Gradle par défaut."
             ./gradlew :app:assembleDebug --no-daemon
           fi
 
@@ -65,7 +84,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: quid-ibi-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: Quid-ibi-main/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
       - name: Upload unit test report
@@ -73,5 +92,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: quid-ibi-unit-test-report
-          path: app/build/reports/tests/testDebugUnitTest/
+          path: Quid-ibi-main/app/build/reports/tests/testDebugUnitTest/
           if-no-files-found: error

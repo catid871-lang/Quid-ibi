@@ -6,3 +6,5 @@ coverage/
 *.log
 .env*
 !.env.example
+google-services.json
+public/assets/aistudio/google-services*.json
