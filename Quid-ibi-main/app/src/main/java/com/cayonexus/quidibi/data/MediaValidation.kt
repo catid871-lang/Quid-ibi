@@ -7,7 +7,7 @@ enum class MediaKind {
     VOICE, IMAGE, VIDEO, PDF, DOCUMENT, FILE;
 
     fun toDbMessageType(): String = when (this) {
-        VOICE -> "voice"
+        VOICE -> "audio"
         IMAGE -> "image"
         VIDEO -> "video"
         PDF, DOCUMENT, FILE -> "file"
@@ -252,9 +252,11 @@ object MediaValidation {
 
         if (forceVoice) {
             canonicalMime = when {
-                mime == "audio/webm" || ext == "webm" -> "audio/webm"
-                mime == "audio/mp4" || ext == "m4a" || ext == "mp4" -> "audio/mp4"
-                mime == "audio/ogg" || ext == "ogg" || ext == "opus" -> "audio/ogg"
+                mime == "audio/webm" || mime == "video/webm" || mime == "audio/x-matroska" || ext == "webm" -> "audio/webm"
+                mime == "audio/mp4" || mime == "video/mp4" || mime == "audio/x-m4a" || mime == "audio/m4a" || ext == "m4a" || ext == "mp4" -> "audio/mp4"
+                mime == "audio/ogg" || mime == "application/ogg" || mime == "audio/opus" || ext == "ogg" || ext == "opus" -> "audio/ogg"
+                mime == "audio/3gpp" || mime == "video/3gpp" || ext == "3gp" -> "audio/3gpp"
+                mime == "audio/aac" || mime == "audio/x-aac" || ext == "aac" -> "audio/aac"
                 else -> canonicalMime
             }
         } else if (mime.isNotEmpty() && descriptor.acceptedMimes.contains(mime)) {

@@ -1,12 +1,14 @@
 package com.cayonexus.quidibi.media
 
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import com.cayonexus.quidibi.data.LocalPickedMedia
 import com.cayonexus.quidibi.data.MediaKind
+import com.cayonexus.quidibi.data.MediaValidation
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -36,6 +38,7 @@ class VoiceRecorderManager(private val context: Context) {
         mr.setAudioSource(MediaRecorder.AudioSource.MIC)
         mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
         mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+        mr.setAudioChannels(1)
         mr.setAudioSamplingRate(44_100)
         mr.setAudioEncodingBitRate(96_000)
         mr.setOutputFile(file.absolutePath)
@@ -57,21 +60,53 @@ class VoiceRecorderManager(private val context: Context) {
 
     fun stopToDraft(): Result<LocalPickedMedia> = runCatching {
         val file = outputFile ?: throw IllegalStateException("Aucun enregistrement en cours.")
-        val dur = elapsedMs().coerceAtLeast(500L).toInt()
-        stopRecordingInternal(deleteFile = false)
-        if (!file.exists() || file.length() <= 0L) {
+        val elapsed = elapsedMs()
+        val stoppedCleanly = stopRecordingInternal(deleteFile = false)
+        outputFile = null
+
+        if (!stoppedCleanly || !file.exists() || file.length() < 64L) {
             file.delete()
-            throw IllegalStateException("Enregistrement audio vide.")
+            throw IllegalStateException("Enregistrement audio trop court. Maintiens au moins 1 seconde.")
         }
+
+        val headBytes = file.inputStream().use { input ->
+            val buf = ByteArray(64)
+            val read = input.read(buf)
+            if (read > 0) buf.copyOf(read) else ByteArray(0)
+        }
+        val validation = MediaValidation.validate(
+            filename = file.name,
+            rawMimeType = "audio/mp4",
+            byteSize = file.length(),
+            headBytes = headBytes,
+            forceVoice = true
+        )
+        if (!validation.valid) {
+            file.delete()
+            throw IllegalStateException(validation.error ?: "Enregistrement audio invalide ou corrompu.")
+        }
+
+        val probedDurationMs = runCatching {
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(file.absolutePath)
+                mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toIntOrNull()
+            } finally {
+                runCatching { mmr.release() }
+            }
+        }.getOrNull()?.takeIf { it > 0 }
+
+        val dur = probedDurationMs ?: elapsed.coerceAtLeast(500L).toInt()
+
         LocalPickedMedia(
             uri = Uri.fromFile(file),
             cachedFile = file,
             originalFilename = file.name,
-            mimeType = "audio/mp4",
+            mimeType = validation.mimeType ?: "audio/mp4",
             byteSize = file.length(),
             kind = MediaKind.VOICE,
-            messageType = "voice",
-            extension = "m4a",
+            messageType = "audio",
+            extension = validation.extension ?: "m4a",
             durationMs = dur
         )
     }
@@ -92,17 +127,29 @@ class VoiceRecorderManager(private val context: Context) {
             return
         }
         if (existing != null) {
-            runCatching { existing.start() }.onSuccess { onStateChanged(true) }
-                .onFailure { onError("Lecture de l'aperçu audio impossible.") }
+            runCatching {
+                val dur = existing.duration
+                if (dur > 0 && existing.currentPosition >= (dur - 150).coerceAtLeast(0)) {
+                    existing.seekTo(0)
+                }
+                existing.start()
+            }.onSuccess { onStateChanged(true) }
+                .onFailure {
+                    stopPreview()
+                    onStateChanged(false)
+                    onError("Lecture de l'aperçu audio impossible.")
+                }
             return
         }
         runCatching {
             val mp = MediaPlayer()
             mp.setDataSource(file.absolutePath)
             mp.setOnCompletionListener {
+                runCatching { mp.seekTo(0) }
                 onStateChanged(false)
             }
             mp.setOnErrorListener { _, _, _ ->
+                stopPreview()
                 onStateChanged(false)
                 onError("Erreur de lecture de l'aperçu audio.")
                 true
@@ -112,6 +159,8 @@ class VoiceRecorderManager(private val context: Context) {
             previewPlayer = mp
             onStateChanged(true)
         }.onFailure {
+            stopPreview()
+            onStateChanged(false)
             onError(it.message ?: "Impossible de lire l'enregistrement.")
         }
     }
@@ -122,16 +171,21 @@ class VoiceRecorderManager(private val context: Context) {
         previewPlayer = null
     }
 
-    private fun stopRecordingInternal(deleteFile: Boolean) {
-        runCatching { recorder?.stop() }
-        runCatching { recorder?.reset() }
-        runCatching { recorder?.release() }
+    private fun stopRecordingInternal(deleteFile: Boolean): Boolean {
+        val mr = recorder
+        var stoppedCleanly = false
+        if (mr != null) {
+            stoppedCleanly = runCatching { mr.stop() }.isSuccess
+            runCatching { mr.reset() }
+            runCatching { mr.release() }
+        }
         recorder = null
         startedAtMs = 0L
         if (deleteFile) {
             outputFile?.delete()
             outputFile = null
         }
+        return stoppedCleanly
     }
 
     fun release() {

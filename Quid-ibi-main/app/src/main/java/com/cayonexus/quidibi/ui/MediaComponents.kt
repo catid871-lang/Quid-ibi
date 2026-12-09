@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
@@ -29,7 +30,6 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Icon
@@ -156,6 +156,15 @@ fun MediaMessageBubble(
                                         Text(
                                             text = MediaValidation.formatFileSize(att.byteSize),
                                             color = contentColor.copy(alpha = 0.75f),
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                    val voiceErr = if (audioController.errorMessageId == msg.id) audioController.playbackError else null
+                                    if (!voiceErr.isNullOrBlank()) {
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            text = voiceErr,
+                                            color = if (isMine) QiTurquoise else QiPink,
                                             style = MaterialTheme.typography.labelSmall
                                         )
                                     }
@@ -381,54 +390,6 @@ fun ChatComposerBar(
             }
         }
 
-        if (voiceDraft != null) {
-            Surface(
-                color = QiSurface,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(
-                        onClick = onToggleVoicePreview,
-                        modifier = Modifier.size(38.dp).background(QiViolet, CircleShape)
-                    ) {
-                        Icon(
-                            if (isPreviewPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = "Écouter l'aperçu",
-                            tint = Color.White
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "Message vocal · ${formatDurationSec(voiceDraft.durationMs?.toLong())}",
-                            fontWeight = FontWeight.SemiBold,
-                            color = QiNight,
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                        Text(
-                            "${MediaValidation.formatFileSize(voiceDraft.byteSize)} · Écoute avant envoi",
-                            color = QiViolet,
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                    }
-                    IconButton(onClick = onDeleteVoiceDraft) {
-                        Icon(Icons.Default.Delete, contentDescription = "Supprimer", tint = QiPink)
-                    }
-                    IconButton(
-                        onClick = onSendVoiceDraft,
-                        enabled = !busy,
-                        modifier = Modifier.size(38.dp).background(QiPink, CircleShape)
-                    ) {
-                        Icon(Icons.Default.Send, contentDescription = "Envoyer le vocal", tint = Color.White)
-                    }
-                }
-            }
-        }
-
         if (showAttachTray && !isRecordingVoice && voiceDraft == null) {
             Row(
                 modifier = Modifier
@@ -445,70 +406,118 @@ fun ChatComposerBar(
             }
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onToggleAttachTray, enabled = !isRecordingVoice && !busy) {
-                Icon(Icons.Default.AttachFile, contentDescription = "Joindre", tint = QiViolet)
-            }
-
-            if (isRecordingVoice) {
-                Surface(
-                    color = QiPink.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(24.dp),
-                    modifier = Modifier.weight(1f)
+        if (voiceDraft != null) {
+            Surface(
+                color = QiSurface,
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                    IconButton(onClick = onDeleteVoiceDraft) {
+                        Icon(Icons.Default.Delete, contentDescription = "Supprimer l'enregistrement", tint = QiPink)
+                    }
+                    IconButton(
+                        onClick = onToggleVoicePreview,
+                        modifier = Modifier.size(40.dp).background(QiViolet, CircleShape)
                     ) {
+                        Icon(
+                            if (isPreviewPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = "Écouter l'aperçu vocal",
+                            tint = Color.White
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            "● Enregistrement ${formatDurationSec(recordingElapsedMs)}",
-                            color = QiPink,
-                            fontWeight = FontWeight.Bold,
+                            "Aperçu vocal · ${formatDurationSec(voiceDraft.durationMs?.toLong())}",
+                            fontWeight = FontWeight.SemiBold,
+                            color = QiNight,
                             style = MaterialTheme.typography.bodySmall
                         )
-                        TextButton(onClick = onCancelVoice) {
-                            Text("Annuler", color = QiPink)
+                        Text(
+                            "${MediaValidation.formatFileSize(voiceDraft.byteSize)} · Écoute avant envoi",
+                            color = QiViolet,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                    IconButton(
+                        onClick = onSendVoiceDraft,
+                        enabled = !busy,
+                        modifier = Modifier.size(42.dp).background(QiPink, CircleShape)
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Envoyer le message vocal", tint = Color.White)
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onToggleAttachTray, enabled = !isRecordingVoice && !busy) {
+                    Icon(Icons.Default.AttachFile, contentDescription = "Joindre", tint = QiViolet)
+                }
+
+                if (isRecordingVoice) {
+                    Surface(
+                        color = QiPink.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(24.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                "● ${formatDurationSec(recordingElapsedMs)} · ■ aperçu",
+                                color = QiPink,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            TextButton(onClick = onCancelVoice) {
+                                Text("Annuler", color = QiPink)
+                            }
                         }
                     }
-                }
-                Spacer(Modifier.width(6.dp))
-                IconButton(
-                    onClick = onStopVoiceToPreview,
-                    modifier = Modifier.size(44.dp).background(QiPink, CircleShape)
-                ) {
-                    Icon(Icons.Default.Stop, contentDescription = "Arrêter", tint = Color.White)
-                }
-            } else {
-                OutlinedTextField(
-                    value = draftText,
-                    onValueChange = onDraftChange,
-                    modifier = Modifier.weight(1f),
-                    placeholder = {
-                        Text(if (pendingMedia != null) "Légende (facultatif)…" else "Écrire un message…")
-                    },
-                    maxLines = 4,
-                    shape = RoundedCornerShape(24.dp)
-                )
-                Spacer(Modifier.width(6.dp))
-                if (draftText.isNotBlank() || pendingMedia != null) {
+                    Spacer(Modifier.width(6.dp))
                     IconButton(
-                        onClick = onSendTextOrMedia,
-                        enabled = !busy,
-                        modifier = Modifier.size(44.dp).background(QiPink, CircleShape)
-                    ) {
-                        Icon(Icons.Default.Send, contentDescription = "Envoyer", tint = Color.White)
-                    }
-                } else {
-                    IconButton(
-                        onClick = onStartVoice,
-                        enabled = !busy,
+                        onClick = onStopVoiceToPreview,
                         modifier = Modifier.size(44.dp).background(QiViolet, CircleShape)
                     ) {
-                        Icon(Icons.Default.Mic, contentDescription = "Message vocal", tint = Color.White)
+                        Icon(Icons.Default.Stop, contentDescription = "Arrêter et préécouter", tint = Color.White)
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = draftText,
+                        onValueChange = onDraftChange,
+                        modifier = Modifier.weight(1f),
+                        placeholder = {
+                            Text(if (pendingMedia != null) "Légende (facultatif)…" else "Écrire un message…")
+                        },
+                        maxLines = 4,
+                        shape = RoundedCornerShape(24.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    if (draftText.isNotBlank() || pendingMedia != null) {
+                        IconButton(
+                            onClick = onSendTextOrMedia,
+                            enabled = !busy,
+                            modifier = Modifier.size(44.dp).background(QiPink, CircleShape)
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Envoyer", tint = Color.White)
+                        }
+                    } else {
+                        IconButton(
+                            onClick = onStartVoice,
+                            enabled = !busy,
+                            modifier = Modifier.size(44.dp).background(QiViolet, CircleShape)
+                        ) {
+                            Icon(Icons.Default.Mic, contentDescription = "Message vocal", tint = Color.White)
+                        }
                     }
                 }
             }

@@ -32,12 +32,20 @@ class AudioPlayerController(
         private set
     var playbackError by mutableStateOf<String?>(null)
         private set
+    var errorMessageId by mutableStateOf<String?>(null)
+        private set
 
     init {
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
-                if (playing) startTicker() else progressJob?.cancel()
+                if (playing) {
+                    playbackError = null
+                    errorMessageId = null
+                    startTicker()
+                } else {
+                    progressJob?.cancel()
+                }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -53,6 +61,7 @@ class AudioPlayerController(
 
             override fun onPlayerError(error: PlaybackException) {
                 isPlaying = false
+                errorMessageId = activeMessageId
                 playbackError = "Lecture audio impossible sur cet appareil."
             }
         })
@@ -71,7 +80,9 @@ class AudioPlayerController(
 
     fun toggle(messageId: String, sourceUrl: String?, fallbackDurationMs: Int?) {
         playbackError = null
+        errorMessageId = null
         if (sourceUrl.isNullOrBlank()) {
+            errorMessageId = messageId
             playbackError = "Fichier audio en attente de signature…"
             return
         }

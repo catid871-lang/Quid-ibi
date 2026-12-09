@@ -27,7 +27,7 @@ export interface UploadedChatMediaResult {
   byteSize?: number;
   extension?: string;
   kind?: ChatMediaKind;
-  messageType?: 'voice' | 'image' | 'video' | 'file';
+  messageType?: 'audio' | 'image' | 'video' | 'file';
   durationMs?: number;
   width?: number;
   height?: number;
@@ -216,29 +216,44 @@ export async function probeBrowserMediaMetadata(
       const objectUrl = URL.createObjectURL(blob);
       const audio = document.createElement('audio');
       audio.preload = 'metadata';
-      const timeout = window.setTimeout(() => {
+      let settled = false;
+      const finish = (dur?: number) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeout);
         URL.revokeObjectURL(objectUrl);
-        resolve(undefined);
-      }, 3000);
+        resolve(dur);
+      };
+      const timeout = window.setTimeout(() => {
+        finish(undefined);
+      }, 900);
 
       audio.onloadedmetadata = () => {
-        window.clearTimeout(timeout);
         const dur =
           Number.isFinite(audio.duration) && audio.duration > 0
             ? Math.round(audio.duration * 1000)
             : undefined;
-        URL.revokeObjectURL(objectUrl);
-        resolve(dur);
+        if (dur !== undefined) {
+          finish(dur);
+        }
+      };
+      audio.ondurationchange = () => {
+        const dur =
+          Number.isFinite(audio.duration) && audio.duration > 0
+            ? Math.round(audio.duration * 1000)
+            : undefined;
+        if (dur !== undefined) {
+          finish(dur);
+        }
       };
       audio.onerror = () => {
-        window.clearTimeout(timeout);
-        URL.revokeObjectURL(objectUrl);
-        resolve(undefined);
+        finish(undefined);
       };
       audio.src = objectUrl;
     });
 
     let waveform: number[] | undefined;
+    let decodedDurationMs: number | undefined;
     try {
       const AudioCtx =
         window.AudioContext ||
@@ -248,6 +263,9 @@ export async function probeBrowserMediaMetadata(
         try {
           const arr = await blob.arrayBuffer();
           const decoded = await ctx.decodeAudioData(arr.slice(0));
+          if (Number.isFinite(decoded.duration) && decoded.duration > 0) {
+            decodedDurationMs = Math.round(decoded.duration * 1000);
+          }
           const channel = decoded.getChannelData(0);
           const step = Math.max(1, Math.floor(channel.length / 80));
           const sampled: number[] = [];
@@ -263,8 +281,8 @@ export async function probeBrowserMediaMetadata(
       waveform = undefined;
     }
 
-    const durationMs = await durationPromise;
-    return { durationMs, waveform };
+    const domDurationMs = await durationPromise;
+    return { durationMs: domDurationMs ?? decodedDurationMs, waveform };
   }
 
   return {};
@@ -444,6 +462,38 @@ export async function uploadChatMedia(
   }
 
   if (uploadError) {
+    const errRecord = uploadError as { status?: unknown; statusCode?: unknown; message?: unknown };
+    const statusRaw = String(errRecord.statusCode ?? errRecord.status ?? '');
+    const msgLower = String(errRecord.message ?? '').toLowerCase();
+    const isAlreadyUploadedSameClientMsg =
+      statusRaw === '409' ||
+      msgLower.includes('already exists') ||
+      msgLower.includes('duplicate');
+
+    if (isAlreadyUploadedSameClientMsg) {
+      const signFnRetry =
+        deps?.signUrl ??
+        ((p: string) => createSignedChatMediaUrl(p, CHAT_MEDIA_SIGNED_TTL_SEC, { client }));
+      const existingSignedUrl = await signFnRetry(storagePath);
+      if (existingSignedUrl) {
+        params.onProgress?.(75);
+        return {
+          ok: true,
+          storagePath,
+          mimeType: check.mimeType,
+          originalFilename: check.originalFilename ?? params.originalFilename,
+          byteSize: check.byteSize ?? check.buffer.byteLength,
+          extension: check.extension || getFileExtension(params.originalFilename),
+          kind: check.kind,
+          messageType: check.messageType,
+          durationMs: params.durationMs,
+          width: params.width,
+          height: params.height,
+          signedUrl: existingSignedUrl,
+        };
+      }
+    }
+
     return {
       ok: false,
       error: formatChatMediaStorageError(uploadError),

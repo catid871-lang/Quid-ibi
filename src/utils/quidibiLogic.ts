@@ -254,6 +254,22 @@ export function isStatusActive(status: Pick<StatusItem, 'expiresAt'>, now = Date
   return status.expiresAt > now;
 }
 
+export function formatStatusRemainingTime(expiresAt: number, now = Date.now()): string {
+  const diffMs = expiresAt - now;
+  if (!Number.isFinite(diffMs) || diffMs <= 0) {
+    return 'Expiré';
+  }
+  const totalMinutes = Math.ceil(diffMs / 60_000);
+  if (totalMinutes < 2) {
+    return '1 min restante';
+  }
+  if (totalMinutes < 60) {
+    return `${totalMinutes} min restantes`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  return `${hours}h restante${hours > 1 ? 's' : ''}`;
+}
+
 export function isQuietHoursActive(dodo: DodoModeSettings, date = new Date()): boolean {
   if (!dodo.enabled) return false;
   const [sh, sm] = dodo.startTime.split(':').map(Number);

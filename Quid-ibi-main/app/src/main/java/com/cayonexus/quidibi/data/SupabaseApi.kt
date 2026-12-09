@@ -13,6 +13,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -22,7 +23,8 @@ data class QiConversation(
     val id: String,
     val title: String,
     val kind: String,
-    val lastMessage: String
+    val lastMessage: String,
+    val peerUserId: String? = null
 )
 
 data class QiAttachment(
@@ -209,10 +211,10 @@ class SupabaseApi(
             request("/rest/v1/conversations?id=in.(${enc(inValue)})&select=id,title,kind,last_message_at&order=last_message_at.desc.nullslast")
         ).asJsonArray
 
-        // Charger les autres participants pour afficher le nom réel du contact en direct
+        // Charger les autres participants actifs pour afficher le nom réel du contact en direct
         val allMembers = runCatching {
             JsonParser.parseString(
-                request("/rest/v1/conversation_members?conversation_id=in.(${enc(inValue)})&select=conversation_id,user_id")
+                request("/rest/v1/conversation_members?conversation_id=in.(${enc(inValue)})&left_at=is.null&select=conversation_id,user_id")
             ).asJsonArray
         }.getOrDefault(JsonArray())
 
@@ -241,22 +243,37 @@ class SupabaseApi(
         return rows.map { r ->
             val o = r.asJsonObject
             val cid = o.get("id").asString
+            val convKind = o.get("kind")?.takeIf { !it.isJsonNull }?.asString ?: "direct"
             val rawTitle = o.get("title")?.takeIf { !it.isJsonNull }?.asString
-            val peerForConv = allMembers.firstOrNull {
-                val m = it.asJsonObject
-                m.get("conversation_id")?.asString == cid && m.get("user_id")?.asString != userId
-            }?.asJsonObject?.get("user_id")?.asString
+            val otherMemberIds = allMembers.mapNotNull { el ->
+                val m = el.asJsonObject
+                if (m.get("conversation_id")?.asString == cid) {
+                    m.get("user_id")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it != userId && it.isNotBlank() }
+                } else {
+                    null
+                }
+            }.distinct()
+            val peerForConv = otherMemberIds.firstOrNull()
+            val validPeerUserId = if (convKind == "direct" && otherMemberIds.size == 1 && peerForConv != null && peerForConv != cid && isUuid(peerForConv)) {
+                peerForConv
+            } else {
+                null
+            }
             val resolvedTitle = rawTitle?.takeIf { it.isNotBlank() }
                 ?: peerForConv?.let { peerMap[it] }
                 ?: "Discussion"
             QiConversation(
-                cid,
-                resolvedTitle,
-                o.get("kind")?.takeIf { !it.isJsonNull }?.asString ?: "direct",
-                "Ouvrir la discussion"
+                id = cid,
+                title = resolvedTitle,
+                kind = convKind,
+                lastMessage = "Ouvrir la discussion",
+                peerUserId = validPeerUserId
             )
         }
     }
+
+    private fun isUuid(value: String): Boolean =
+        runCatching { UUID.fromString(value.trim()) }.isSuccess
 
     suspend fun messages(conversationId: String): List<QiMessage> {
         val rows = JsonParser.parseString(
@@ -264,7 +281,13 @@ class SupabaseApi(
         ).asJsonArray
 
         val msgIds = rows.mapNotNull { it.asJsonObject.get("id")?.asString }
-        val attachmentsByMsgId = fetchAttachmentsForMessageIds(msgIds)
+        val msgTypesById = rows.mapNotNull { r ->
+            val o = r.asJsonObject
+            val id = o.get("id")?.asString ?: return@mapNotNull null
+            val t = o.get("message_type")?.takeIf { !it.isJsonNull }?.asString ?: return@mapNotNull null
+            id to t
+        }.toMap()
+        val attachmentsByMsgId = fetchAttachmentsForMessageIds(msgIds, msgTypesById)
 
         return rows.map { r ->
             val o = r.asJsonObject
@@ -283,7 +306,10 @@ class SupabaseApi(
         }
     }
 
-    suspend fun fetchAttachmentsForMessageIds(messageIds: List<String>): Map<String, QiAttachment> {
+    suspend fun fetchAttachmentsForMessageIds(
+        messageIds: List<String>,
+        messageTypeByMsgId: Map<String, String> = emptyMap()
+    ): Map<String, QiAttachment> {
         if (messageIds.isEmpty()) return emptyMap()
         val attRows = runCatching {
             JsonParser.parseString(
@@ -304,7 +330,7 @@ class SupabaseApi(
             val mime = o.get("mime_type")?.takeIf { !it.isJsonNull }?.asString ?: "application/octet-stream"
             val origName = o.get("original_filename")?.takeIf { !it.isJsonNull }?.asString
                 ?: storagePath.substringAfterLast('/')
-            val kind = MediaValidation.inferKindFromMetadata(mime, origName, null)
+            val kind = MediaValidation.inferKindFromMetadata(mime, origName, messageTypeByMsgId[msgId])
             result[msgId] = QiAttachment(
                 id = o.get("id")?.asString ?: storagePath,
                 messageId = msgId,
@@ -365,10 +391,13 @@ class SupabaseApi(
         clientMessageId: String = UUID.randomUUID().toString(),
         messageType: String = "text"
     ): QiMessage {
+        val rawType = messageType.trim().lowercase(Locale.US)
+        val dbMessageType = if (rawType == "voice") "audio" else rawType.ifBlank { "text" }
+
         val obj = JsonObject().apply {
             addProperty("conversation_id", conversationId)
             addProperty("sender_id", userId)
-            addProperty("message_type", messageType)
+            addProperty("message_type", dbMessageType)
             addProperty("client_message_id", clientMessageId)
             if (body.isNotBlank()) addProperty("body", body) else add("body", null)
             add("ciphertext", null)
@@ -391,7 +420,7 @@ class SupabaseApi(
             senderId = row.get("sender_id").asString,
             body = row.get("body")?.takeIf { !it.isJsonNull }?.asString ?: "",
             createdAt = row.get("created_at")?.takeIf { !it.isJsonNull }?.asString ?: "",
-            messageType = row.get("message_type")?.takeIf { !it.isJsonNull }?.asString ?: messageType,
+            messageType = row.get("message_type")?.takeIf { !it.isJsonNull }?.asString ?: dbMessageType,
             clientMessageId = row.get("client_message_id")?.takeIf { !it.isJsonNull }?.asString
         )
     }
@@ -459,14 +488,24 @@ class SupabaseApi(
             fallbackExt = media.extension
         )
 
-        // Étape 1 : Upload vers quiibi-chat-media (0% -> 80%)
+        // Étape 1 : Upload vers quiibi-chat-media (0% -> 80%), tolérant à une reprise idempotente HTTP 409 sur le même clientMessageId
         onProgress(0.05f)
-        uploadStorageObject(
-            storagePath = storagePath,
-            media = media,
-            onProgress = { ratio -> onProgress(0.05f + ratio * 0.75f) },
-            onCallCreated = onActiveCall
-        )
+        var preExistingSignedUrl: String? = null
+        try {
+            uploadStorageObject(
+                storagePath = storagePath,
+                media = media,
+                onProgress = { ratio -> onProgress(0.05f + ratio * 0.75f) },
+                onCallCreated = onActiveCall
+            )
+        } catch (ex: SupabaseHttpException) {
+            if (ex.code == 409) {
+                preExistingSignedUrl = signChatMediaUrls(listOf(storagePath))[storagePath]
+                if (preExistingSignedUrl == null) throw ex
+            } else {
+                throw ex
+            }
+        }
 
         // Étape 2 : Insertion dans public.messages (rollback Storage si échec)
         onProgress(0.85f)
@@ -483,7 +522,7 @@ class SupabaseApi(
             throw ex
         }
 
-        // Étape 3 : Insertion dans public.message_attachments (rollback Storage si échec)
+        // Étape 3 : Insertion dans public.message_attachments (reprise 409 ou rollback Storage si échec)
         onProgress(0.92f)
         val attPayload = JsonObject().apply {
             addProperty("message_id", insertedMsg.id)
@@ -497,12 +536,20 @@ class SupabaseApi(
         }
 
         val attRow = try {
-            val rawAtt = request(
-                "/rest/v1/message_attachments?select=$ATTACHMENT_SELECT",
-                "POST",
-                attPayload.toString(),
-                prefer = "return=representation"
-            )
+            val rawAtt = try {
+                request(
+                    "/rest/v1/message_attachments?select=$ATTACHMENT_SELECT",
+                    "POST",
+                    attPayload.toString(),
+                    prefer = "return=representation"
+                )
+            } catch (ex: SupabaseHttpException) {
+                if (ex.code == 409) {
+                    request("/rest/v1/message_attachments?message_id=eq.${enc(insertedMsg.id)}&select=$ATTACHMENT_SELECT")
+                } else {
+                    throw ex
+                }
+            }
             JsonParser.parseString(rawAtt).asJsonArray.firstOrNull()?.asJsonObject
                 ?: throw IOException("Réponse vide lors de l'enregistrement de la pièce jointe.")
         } catch (ex: Exception) {
@@ -510,8 +557,7 @@ class SupabaseApi(
             throw ex
         }
 
-        val signedMap = signChatMediaUrls(listOf(storagePath))
-        val signedUrl = signedMap[storagePath]
+        val signedUrl = preExistingSignedUrl ?: signChatMediaUrls(listOf(storagePath))[storagePath]
         onProgress(1f)
 
         return insertedMsg.copy(
@@ -534,13 +580,22 @@ class SupabaseApi(
     }
 
     suspend fun registerDevice(userId: String, token: String) {
+        val cleanUserId = userId.trim()
+        val cleanToken = token.trim()
+        require(cleanUserId.isNotEmpty() && isUuid(cleanUserId)) { "Identifiant utilisateur invalide." }
+        require(cleanToken.isNotEmpty()) { "Jeton push vide." }
+
         val obj = JsonObject().apply {
-            addProperty("user_id", userId)
+            addProperty("user_id", cleanUserId)
             addProperty("platform", "android")
-            addProperty("fcm_token", token)
-            addProperty("is_active", true)
+            addProperty("push_token", cleanToken)
         }
-        request("/rest/v1/user_devices?on_conflict=fcm_token", "POST", obj.toString(), prefer = "resolution=merge-duplicates,return=minimal")
+        request(
+            path = "/rest/v1/user_devices?on_conflict=user_id,push_token",
+            method = "POST",
+            body = obj.toString(),
+            prefer = "resolution=merge-duplicates,return=minimal"
+        )
     }
 
     private fun enc(v: String) = URLEncoder.encode(v, "UTF-8")

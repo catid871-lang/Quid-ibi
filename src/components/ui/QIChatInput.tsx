@@ -21,9 +21,12 @@ import { formatCallDuration } from '../../utils/quidibiLogic';
 import {
   computeWaveformPeaks,
   formatFileSize,
+  resolveVoiceComposerPhase,
+  resolveVoiceExtensionAndMime,
   selectSupportedVoiceRecorderMimeType,
   validateChatAttachmentFile,
   type ChatMediaKind,
+  type RecorderCodecChoice,
 } from '../../utils/mediaValidation';
 import { probeBrowserMediaMetadata } from '../../services/mediaService';
 import { QIIconButton } from './QIIconButton';
@@ -96,6 +99,7 @@ export const QIChatInput: React.FC<QIChatInputProps> = ({
 
   // Voice recording state
   const [isRecording, setIsRecording] = useState(false);
+  const [isPreparingVoice, setIsPreparingVoice] = useState(false);
   const [recordMs, setRecordMs] = useState(0);
   const [liveLevels, setLiveLevels] = useState<number[]>(() =>
     Array.from({ length: 18 }, () => 22)
@@ -184,6 +188,7 @@ export const QIChatInput: React.FC<QIChatInputProps> = ({
     }
     setIsPreviewPlaying(false);
     setPreviewCurrentSec(0);
+    setComposerError(null);
     releaseObjectUrl(voiceDraft?.previewUrl);
     setVoiceDraft(null);
   };
@@ -272,9 +277,11 @@ export const QIChatInput: React.FC<QIChatInputProps> = ({
 
       const codec = selectSupportedVoiceRecorderMimeType();
       let recorder: MediaRecorder;
+      let usedCodec: RecorderCodecChoice | null = null;
       if (codec) {
         try {
           recorder = new MediaRecorder(stream, { mimeType: codec.recorderMimeType });
+          usedCodec = codec;
         } catch {
           recorder = new MediaRecorder(stream);
         }
@@ -288,6 +295,20 @@ export const QIChatInput: React.FC<QIChatInputProps> = ({
       recordStartTimeRef.current = Date.now();
       setRecordMs(0);
 
+      for (const track of stream.getAudioTracks()) {
+        track.addEventListener('ended', () => {
+          if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+            try {
+              mediaRecorderRef.current.stop();
+            } catch {
+              stopRecordingHardware();
+              setIsRecording(false);
+              setRecordMs(0);
+            }
+          }
+        });
+      }
+
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) {
           recordChunksRef.current.push(ev.data);
@@ -297,6 +318,7 @@ export const QIChatInput: React.FC<QIChatInputProps> = ({
       recorder.onerror = () => {
         stopRecordingHardware();
         setIsRecording(false);
+        setRecordMs(0);
         setComposerError('Erreur pendant l’enregistrement audio.');
       };
 
@@ -305,35 +327,30 @@ export const QIChatInput: React.FC<QIChatInputProps> = ({
         const elapsedMs = Math.max(400, Date.now() - recordStartTimeRef.current);
         const chunks = [...recordChunksRef.current];
         const sampledLevels = [...recordedSamplesRef.current];
-        const recorderActualMime = recorder.mimeType || codec?.recorderMimeType || 'audio/webm';
+        const recorderActualMime = recorder.mimeType || usedCodec?.recorderMimeType || '';
+        const { extension: ext, storageMimeType } = resolveVoiceExtensionAndMime(
+          recorderActualMime,
+          usedCodec
+        );
         stopRecordingHardware();
         setIsRecording(false);
         setRecordMs(0);
 
         if (wasDiscarded || chunks.length === 0) {
+          if (!wasDiscarded) {
+            setComposerError('Enregistrement audio trop court. Maintiens au moins 1 seconde.');
+          }
           return;
         }
 
-        const rawBlob = new Blob(chunks, { type: recorderActualMime });
-        if (rawBlob.size <= 0) {
-          setComposerError('Enregistrement audio vide. Réessaie en maintenant plus longtemps.');
+        const rawBlob = new Blob(chunks, { type: recorderActualMime || storageMimeType });
+        if (rawBlob.size < 64) {
+          setComposerError('Enregistrement audio trop court. Maintiens au moins 1 seconde.');
           return;
         }
 
-        setIsPreparingFile(true);
+        setIsPreparingVoice(true);
         try {
-          const lowerActualMime = recorderActualMime.toLowerCase();
-          const ext =
-            codec?.extension ??
-            (lowerActualMime.includes('ogg') || lowerActualMime.includes('opus')
-              ? 'ogg'
-              : lowerActualMime.includes('mp4')
-              ? 'm4a'
-              : lowerActualMime.includes('aac')
-              ? 'aac'
-              : lowerActualMime.includes('3gp')
-              ? '3gp'
-              : 'webm');
           const filename = `vocal_${new Date()
             .toISOString()
             .replace(/[:.]/g, '-')}.${ext}`;
@@ -375,8 +392,10 @@ export const QIChatInput: React.FC<QIChatInputProps> = ({
             waveform,
             previewUrl,
           });
+        } catch {
+          setComposerError('Impossible de préparer l’aperçu du message vocal. Réessaie.');
         } finally {
-          setIsPreparingFile(false);
+          setIsPreparingVoice(false);
         }
       };
 
@@ -388,6 +407,9 @@ export const QIChatInput: React.FC<QIChatInputProps> = ({
             .webkitAudioContext;
         if (AudioCtx) {
           const ctx = new AudioCtx();
+          if (ctx.state === 'suspended') {
+            void ctx.resume().catch(() => {});
+          }
           audioCtxRef.current = ctx;
           const source = ctx.createMediaStreamSource(stream);
           const analyser = ctx.createAnalyser();
@@ -421,16 +443,34 @@ export const QIChatInput: React.FC<QIChatInputProps> = ({
 
   const handleStopRecordingToPreview = () => {
     const rec = mediaRecorderRef.current;
-    if (!rec || rec.state === 'inactive') return;
+    if (!rec || rec.state === 'inactive') {
+      stopRecordingHardware();
+      setIsRecording(false);
+      setRecordMs(0);
+      return;
+    }
     discardRecordingRef.current = false;
-    rec.stop();
+    try {
+      rec.stop();
+    } catch {
+      stopRecordingHardware();
+      setIsRecording(false);
+      setRecordMs(0);
+      setComposerError('Impossible de finaliser l’enregistrement audio.');
+    }
   };
 
   const handleCancelRecording = () => {
     const rec = mediaRecorderRef.current;
     discardRecordingRef.current = true;
     if (rec && rec.state !== 'inactive') {
-      rec.stop();
+      try {
+        rec.stop();
+      } catch {
+        stopRecordingHardware();
+        setIsRecording(false);
+        setRecordMs(0);
+      }
     } else {
       stopRecordingHardware();
       setIsRecording(false);
@@ -456,8 +496,17 @@ export const QIChatInput: React.FC<QIChatInputProps> = ({
     await onSend({ text: '', media: payload });
   };
 
+  const voicePhase = resolveVoiceComposerPhase({
+    isRecording,
+    isPreparingVoice,
+    hasVoiceDraft: Boolean(voiceDraft),
+  });
+
   const canSendTextOrMedia =
-    !isSending && !isPreparingFile && (value.trim().length > 0 || Boolean(pendingMedia));
+    !isSending &&
+    !isPreparingFile &&
+    voicePhase === 'idle' &&
+    (value.trim().length > 0 || Boolean(pendingMedia));
 
   const handleSendTextOrMedia = async () => {
     if (!canSendTextOrMedia) return;
@@ -490,9 +539,26 @@ export const QIChatInput: React.FC<QIChatInputProps> = ({
       audio.pause();
       setIsPreviewPlaying(false);
     } else {
+      if (audio.error || audio.readyState === 0) {
+        audio.load();
+      }
+      if (
+        audio.ended ||
+        (Number.isFinite(audio.duration) &&
+          audio.duration > 0 &&
+          audio.currentTime >= audio.duration - 0.1)
+      ) {
+        audio.currentTime = 0;
+      }
       void audio.play().then(
-        () => setIsPreviewPlaying(true),
-        () => setComposerError('Lecture de l’aperçu audio impossible.')
+        () => {
+          setComposerError(null);
+          setIsPreviewPlaying(true);
+        },
+        () => {
+          setIsPreviewPlaying(false);
+          setComposerError('Lecture de l’aperçu audio impossible.');
+        }
       );
     }
   };
@@ -641,79 +707,34 @@ export const QIChatInput: React.FC<QIChatInputProps> = ({
         </div>
       )}
 
-      {/* Recorded voice preview bar (listen before sending!) */}
-      {voiceDraft && (
-        <div className="flex items-center justify-between gap-2.5 mb-2 p-2.5 rounded-2xl bg-[#ECE8F8] dark:bg-[#ECE8F8]/12 border border-[#7C4DFF]/30">
-          {voiceDraft.previewUrl && (
-            <audio
-              ref={previewAudioRef}
-              src={voiceDraft.previewUrl}
-              preload="metadata"
-              onTimeUpdate={(ev) => setPreviewCurrentSec(Math.floor(ev.currentTarget.currentTime))}
-              onEnded={() => {
-                setIsPreviewPlaying(false);
-                setPreviewCurrentSec(0);
-              }}
-            />
-          )}
-          <div className="flex items-center gap-2.5 flex-1 min-w-0">
-            <button
-              type="button"
-              onClick={toggleVoicePreviewPlayback}
-              aria-label={isPreviewPlaying ? 'Mettre en pause l’aperçu vocal' : 'Écouter l’aperçu vocal'}
-              className="w-9 h-9 rounded-full bg-[#7C4DFF] text-[#F8F6FF] flex items-center justify-center shrink-0 cursor-pointer"
-            >
-              {isPreviewPlaying ? (
-                <Pause className="w-4 h-4" />
-              ) : (
-                <Play className="w-4 h-4 fill-current ml-0.5" />
-              )}
-            </button>
-            <div className="flex-1 min-w-0">
-              <div className="flex items-end gap-0.5 h-5">
-                {(voiceDraft.waveform ?? []).map((amp, i) => (
-                  <span
-                    key={i}
-                    style={{ height: `${Math.max(20, amp)}%` }}
-                    className="w-1 rounded-full bg-[#7C4DFF]/75 dark:bg-[#2EE6C5]/80"
-                  />
-                ))}
-              </div>
-              <p className="text-[11px] text-[#1B1530]/75 dark:text-[#F8F6FF]/75 tabular-nums mt-0.5">
-                {isPreviewPlaying
-                  ? formatCallDuration(previewCurrentSec)
-                  : formatCallDuration(
-                      Math.max(1, Math.round((voiceDraft.durationMs ?? 1000) / 1000))
-                    )}{' '}
-                · {formatFileSize(voiceDraft.byteSize)} · Prêt à envoyer
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1.5 shrink-0">
-            <QIIconButton
-              label="Supprimer l’enregistrement vocal"
-              variant="surface"
-              size="sm"
-              onClick={clearVoiceDraft}
-            >
-              <Trash2 className="w-4 h-4 text-[#FF4F9A]" />
-            </QIIconButton>
-            <QIIconButton
-              label="Envoyer le message vocal"
-              variant="accent"
-              size="sm"
-              disabled={isSending}
-              onClick={() => void handleSendVoiceDraft()}
-            >
-              <Send className="w-4 h-4" />
-            </QIIconButton>
-          </div>
-        </div>
+      {/* Hidden audio player for voice draft preview */}
+      {voiceDraft?.previewUrl && (
+        <audio
+          key={voiceDraft.previewUrl}
+          ref={previewAudioRef}
+          src={voiceDraft.previewUrl}
+          preload="auto"
+          onTimeUpdate={(ev) => {
+            const cur = ev.currentTarget.currentTime;
+            if (Number.isFinite(cur)) {
+              setPreviewCurrentSec(Math.floor(cur));
+            }
+          }}
+          onEnded={() => {
+            setIsPreviewPlaying(false);
+            setPreviewCurrentSec(0);
+          }}
+          onError={() => {
+            if (isPreviewPlaying) {
+              setComposerError('Lecture de l’aperçu audio impossible.');
+            }
+            setIsPreviewPlaying(false);
+          }}
+        />
       )}
 
       {/* Attachment picker tray */}
-      {showMediaTray && !isRecording && !voiceDraft && (
+      {showMediaTray && voicePhase === 'idle' && (
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-2.5 p-2 rounded-2xl bg-[#ECE8F8] dark:bg-[#ECE8F8]/10">
           <button
             type="button"
@@ -789,100 +810,192 @@ export const QIChatInput: React.FC<QIChatInputProps> = ({
         </div>
       )}
 
-      {/* Composer row */}
-      <div className="flex items-center gap-2">
-        <QIIconButton
-          label="Joindre un média ou fichier"
-          variant={showMediaTray ? 'primary' : 'surface'}
-          size="md"
-          disabled={isRecording || isSending || isPreparingFile}
-          onClick={() => setShowMediaTray((s) => !s)}
+      {/* Composer row — switches cleanly between idle, recording, preparing_voice, and voice_preview */}
+      {voicePhase === 'voice_preview' && voiceDraft ? (
+        <div
+          data-testid="voice-preview-bar"
+          className="flex items-center gap-2.5 p-2 rounded-2xl bg-[#ECE8F8] dark:bg-[#ECE8F8]/12 border border-[#7C4DFF]/35"
         >
-          <Paperclip className="w-4 h-4" />
-        </QIIconButton>
-
-        {isRecording ? (
-          <div className="flex-1 flex items-center justify-between gap-2.5 min-h-[44px] px-3.5 rounded-full bg-[#FF4F9A]/15 border border-[#FF4F9A]">
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="w-2.5 h-2.5 rounded-full bg-[#FF4F9A] animate-pulse shrink-0" />
-              <span className="text-xs font-semibold text-[#1B1530] dark:text-[#F8F6FF] tabular-nums shrink-0">
-                {formatCallDuration(Math.floor(recordMs / 1000))}
-              </span>
-              <div className="hidden xs:flex items-center gap-0.5 h-5 overflow-hidden">
-                {liveLevels.slice(-12).map((lvl, idx) => (
-                  <span
-                    key={idx}
-                    style={{ height: `${Math.max(20, lvl)}%` }}
-                    className="w-1 rounded-full bg-[#FF4F9A]"
-                  />
-                ))}
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={handleCancelRecording}
-              className="text-xs font-semibold text-[#FF4F9A] px-2 py-1 rounded-full hover:bg-[#FF4F9A]/15 cursor-pointer shrink-0"
-            >
-              Annuler
-            </button>
-          </div>
-        ) : (
-          <div className="flex-1 flex items-center min-h-[44px] px-4 rounded-full bg-[#ECE8F8] dark:bg-[#ECE8F8]/12 border border-[#1B1530]/8 dark:border-[#ECE8F8]/14 focus-within:border-[#7C4DFF]">
-            <input
-              type="text"
-              value={value}
-              disabled={isSending || isPreparingFile}
-              onChange={(e) => onChange(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleSendTextOrMedia();
-                }
-              }}
-              placeholder={
-                isPreparingFile
-                  ? 'Préparation du fichier…'
-                  : pendingMedia
-                  ? 'Ajouter une légende (facultatif)…'
-                  : 'Écrire un message…'
-              }
-              aria-label="Écrire un message"
-              className="w-full bg-transparent text-sm text-[#1B1530] dark:text-[#F8F6FF] placeholder:text-[#1B1530]/45 dark:placeholder:text-[#F8F6FF]/45 focus:outline-none py-2 disabled:opacity-60"
-            />
-          </div>
-        )}
-
-        {isRecording ? (
           <QIIconButton
-            label="Arrêter et écouter le vocal"
-            variant="accent"
+            label="Supprimer l’enregistrement vocal"
+            variant="surface"
             size="md"
-            onClick={handleStopRecordingToPreview}
+            onClick={clearVoiceDraft}
           >
-            <Square className="w-4 h-4 fill-current" />
+            <Trash2 className="w-4 h-4 text-[#FF4F9A]" />
           </QIIconButton>
-        ) : canSendTextOrMedia ? (
+
+          <button
+            type="button"
+            onClick={toggleVoicePreviewPlayback}
+            aria-label={
+              isPreviewPlaying ? 'Mettre en pause l’aperçu vocal' : 'Écouter l’aperçu vocal'
+            }
+            className="w-10 h-10 rounded-full bg-[#7C4DFF] text-[#F8F6FF] flex items-center justify-center shrink-0 cursor-pointer shadow-[0_4px_12px_rgba(124,77,255,0.28)]"
+          >
+            {isPreviewPlaying ? (
+              <Pause className="w-4 h-4" />
+            ) : (
+              <Play className="w-4 h-4 fill-current ml-0.5" />
+            )}
+          </button>
+
+          <div className="flex-1 min-w-0">
+            <div className="flex items-end gap-0.5 h-5">
+              {(() => {
+                const bars = voiceDraft.waveform ?? [];
+                const totalSec = Math.max(
+                  1,
+                  Math.round((voiceDraft.durationMs ?? 1000) / 1000)
+                );
+                const progressRatio = isPreviewPlaying
+                  ? Math.min(1, previewCurrentSec / totalSec)
+                  : 0;
+                return bars.map((amp, i) => {
+                  const active =
+                    bars.length > 0 && i / bars.length <= progressRatio && isPreviewPlaying;
+                  return (
+                    <span
+                      key={i}
+                      style={{ height: `${Math.max(20, amp)}%` }}
+                      className={`w-1 rounded-full transition-colors ${
+                        active
+                          ? 'bg-[#FF4F9A]'
+                          : 'bg-[#7C4DFF]/75 dark:bg-[#2EE6C5]/80'
+                      }`}
+                    />
+                  );
+                });
+              })()}
+            </div>
+            <p className="text-[11px] text-[#1B1530]/75 dark:text-[#F8F6FF]/75 tabular-nums mt-0.5 truncate">
+              {isPreviewPlaying
+                ? `${formatCallDuration(previewCurrentSec)} / ${formatCallDuration(
+                    Math.max(1, Math.round((voiceDraft.durationMs ?? 1000) / 1000))
+                  )}`
+                : formatCallDuration(
+                    Math.max(1, Math.round((voiceDraft.durationMs ?? 1000) / 1000))
+                  )}{' '}
+              · {formatFileSize(voiceDraft.byteSize)} · Aperçu avant envoi
+            </p>
+          </div>
+
           <QIIconButton
-            label="Envoyer le message"
+            label="Envoyer le message vocal"
             variant="accent"
             size="md"
-            disabled={isSending || isPreparingFile}
-            onClick={() => void handleSendTextOrMedia()}
+            disabled={isSending}
+            onClick={() => void handleSendVoiceDraft()}
           >
             <Send className="w-4 h-4" />
           </QIIconButton>
-        ) : (
+        </div>
+      ) : voicePhase === 'preparing_voice' ? (
+        <div
+          data-testid="voice-preparing-bar"
+          className="flex items-center justify-center gap-2.5 min-h-[44px] px-4 rounded-full bg-[#ECE8F8] dark:bg-[#ECE8F8]/12 border border-[#7C4DFF]/30 text-xs font-medium text-[#7C4DFF] dark:text-[#2EE6C5]"
+        >
+          <span className="w-2.5 h-2.5 rounded-full bg-[#7C4DFF] animate-pulse shrink-0" />
+          <span>Préparation de l’aperçu vocal…</span>
+        </div>
+      ) : (
+        <div className="flex items-center gap-2">
           <QIIconButton
-            label="Enregistrer un message vocal"
-            variant="primary"
+            label="Joindre un média ou fichier"
+            variant={showMediaTray ? 'primary' : 'surface'}
             size="md"
-            disabled={isSending || isPreparingFile}
-            onClick={() => void handleStartVoiceRecording()}
+            disabled={isRecording || isSending || isPreparingFile}
+            onClick={() => setShowMediaTray((s) => !s)}
           >
-            <Mic className="w-4 h-4" />
+            <Paperclip className="w-4 h-4" />
           </QIIconButton>
-        )}
-      </div>
+
+          {isRecording ? (
+            <div className="flex-1 flex items-center justify-between gap-2.5 min-h-[44px] px-3.5 rounded-full bg-[#FF4F9A]/15 border border-[#FF4F9A]">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#FF4F9A] animate-pulse shrink-0" />
+                <span className="text-xs font-semibold text-[#1B1530] dark:text-[#F8F6FF] tabular-nums shrink-0">
+                  {formatCallDuration(Math.floor(recordMs / 1000))}
+                </span>
+                <div className="hidden xs:flex items-center gap-0.5 h-5 overflow-hidden">
+                  {liveLevels.slice(-12).map((lvl, idx) => (
+                    <span
+                      key={idx}
+                      style={{ height: `${Math.max(20, lvl)}%` }}
+                      className="w-1 rounded-full bg-[#FF4F9A]"
+                    />
+                  ))}
+                </div>
+                <span className="hidden sm:inline text-[11px] text-[#1B1530]/65 dark:text-[#F8F6FF]/65 truncate">
+                  ■ pour préécouter
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleCancelRecording}
+                className="text-xs font-semibold text-[#FF4F9A] px-2 py-1 rounded-full hover:bg-[#FF4F9A]/15 cursor-pointer shrink-0"
+              >
+                Annuler
+              </button>
+            </div>
+          ) : (
+            <div className="flex-1 flex items-center min-h-[44px] px-4 rounded-full bg-[#ECE8F8] dark:bg-[#ECE8F8]/12 border border-[#1B1530]/8 dark:border-[#ECE8F8]/14 focus-within:border-[#7C4DFF]">
+              <input
+                type="text"
+                value={value}
+                disabled={isSending || isPreparingFile}
+                onChange={(e) => onChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleSendTextOrMedia();
+                  }
+                }}
+                placeholder={
+                  isPreparingFile
+                    ? 'Préparation du fichier…'
+                    : pendingMedia
+                    ? 'Ajouter une légende (facultatif)…'
+                    : 'Écrire un message…'
+                }
+                aria-label="Écrire un message"
+                className="w-full bg-transparent text-sm text-[#1B1530] dark:text-[#F8F6FF] placeholder:text-[#1B1530]/45 dark:placeholder:text-[#F8F6FF]/45 focus:outline-none py-2 disabled:opacity-60"
+              />
+            </div>
+          )}
+
+          {isRecording ? (
+            <QIIconButton
+              label="Arrêter et préécouter le vocal"
+              variant="primary"
+              size="md"
+              onClick={handleStopRecordingToPreview}
+            >
+              <Square className="w-4 h-4 fill-current" />
+            </QIIconButton>
+          ) : canSendTextOrMedia ? (
+            <QIIconButton
+              label="Envoyer le message"
+              variant="accent"
+              size="md"
+              disabled={isSending || isPreparingFile}
+              onClick={() => void handleSendTextOrMedia()}
+            >
+              <Send className="w-4 h-4" />
+            </QIIconButton>
+          ) : (
+            <QIIconButton
+              label="Enregistrer un message vocal"
+              variant="primary"
+              size="md"
+              disabled={isSending || isPreparingFile}
+              onClick={() => void handleStartVoiceRecording()}
+            >
+              <Mic className="w-4 h-4" />
+            </QIIconButton>
+          )}
+        </div>
+      )}
     </div>
   );
 };

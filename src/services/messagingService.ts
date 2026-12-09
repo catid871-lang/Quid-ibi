@@ -804,11 +804,14 @@ export const messagingService = {
         ? params.clientMessageId
         : generateClientMessageId();
 
+    const rawMessageType = (params.messageType ?? 'text').trim().toLowerCase();
+    const dbMessageType = rawMessageType === 'voice' ? 'audio' : rawMessageType || 'text';
+
     try {
       const insertPayload: Record<string, unknown> = {
         conversation_id: params.conversationId,
         sender_id: params.senderId,
-        message_type: params.messageType ?? 'text',
+        message_type: dbMessageType,
         client_message_id: clientMessageId,
         reply_to_message_id: params.replyToMessageId ?? null,
         body: text || null,
@@ -971,17 +974,36 @@ export const messagingService = {
       mime_type: uploadRes.mimeType,
       original_filename: uploadRes.originalFilename ?? params.originalFilename,
       byte_size: uploadRes.byteSize ?? params.file.size,
-      duration_ms: uploadRes.durationMs ?? null,
-      width: uploadRes.width ?? null,
-      height: uploadRes.height ?? null,
+      duration_ms: uploadRes.durationMs ?? params.durationMs ?? null,
+      width: uploadRes.width ?? params.width ?? null,
+      height: uploadRes.height ?? params.height ?? null,
     };
 
     try {
-      const { data: attData, error: attErr } = await client
+      let attData: Record<string, unknown> | null = null;
+      let attErr: { message?: string; code?: string } | null = null;
+
+      const insertRes = await client
         .from('message_attachments')
         .insert(attachmentInsertPayload)
         .select(MESSAGE_ATTACHMENT_SELECT_COLUMNS)
         .single();
+
+      attData = (insertRes.data as Record<string, unknown> | null) ?? null;
+      attErr = insertRes.error;
+
+      // Idempotency recovery if a retry hits a duplicate attachment on the same message_id
+      if (attErr?.code === '23505') {
+        const existingAttRes = await client
+          .from('message_attachments')
+          .select(MESSAGE_ATTACHMENT_SELECT_COLUMNS)
+          .eq('message_id', msgRes.message.id)
+          .maybeSingle();
+        if (!existingAttRes.error && existingAttRes.data) {
+          attData = existingAttRes.data as Record<string, unknown>;
+          attErr = null;
+        }
+      }
 
       if (attErr || !attData) {
         await removeFn(uploadRes.storagePath, { client });
@@ -999,12 +1021,12 @@ export const messagingService = {
       }
 
       const mappedAttachment = mapDatabaseAttachmentRow(
-        attData as Record<string, unknown>,
+        attData,
         uploadRes.signedUrl ?? null,
         uploadRes.messageType
       );
 
-      const isVoice = uploadRes.messageType === 'voice';
+      const isVoice = uploadRes.messageType === 'audio';
       const hydratedMsg: ChatMessage = {
         ...msgRes.message,
         messageType: uploadRes.messageType,
@@ -1135,21 +1157,26 @@ export const messagingService = {
     if (!supabase || !isUuid(conversationId) || !isUuid(currentUserId)) return () => {};
 
     let disposed = false;
+    const knownMessageRowsById = new Map<string, Record<string, unknown>>();
+    const hydratedMessageIds = new Set<string>();
 
     const hydrateRealtimeAttachments = async (baseRow: Record<string, unknown>) => {
       const msgId = String(baseRow.id ?? '');
       const msgType = typeof baseRow.message_type === 'string' ? baseRow.message_type : 'text';
-      if (!msgId || msgType === 'text' || baseRow.deleted_at) return;
+      if (!msgId || msgType === 'text' || baseRow.deleted_at || hydratedMessageIds.has(msgId)) {
+        return;
+      }
 
-      const delays = [120, 450, 1100];
+      const delays = [150, 500, 1200, 2500];
       for (const delay of delays) {
         await new Promise((r) => window.setTimeout(r, delay));
-        if (disposed) return;
+        if (disposed || hydratedMessageIds.has(msgId)) return;
         const { byMessageId, signedUrlByPath } = await this.fetchSignedAttachmentsForMessages([
           msgId,
         ]);
         const attRows = byMessageId.get(msgId) ?? [];
         if (attRows.length > 0 && callbacks.onMessageUpdate) {
+          hydratedMessageIds.add(msgId);
           const hydrated = mapDatabaseMessage(
             baseRow,
             [],
@@ -1176,6 +1203,8 @@ export const messagingService = {
         },
         (payload) => {
           const row = payload.new as Record<string, unknown>;
+          const rowId = String(row.id ?? '');
+          if (rowId) knownMessageRowsById.set(rowId, row);
           const msg = mapDatabaseMessage(row, [], currentUserId);
           callbacks.onMessage(msg);
           if (msg.messageType && msg.messageType !== 'text' && !row.deleted_at) {
@@ -1192,10 +1221,58 @@ export const messagingService = {
           filter: `conversation_id=eq.${conversationId}`,
         },
         (payload) => {
+          const row = payload.new as Record<string, unknown>;
+          const rowId = String(row.id ?? '');
+          if (rowId) knownMessageRowsById.set(rowId, row);
           if (callbacks.onMessageUpdate) {
-            const row = payload.new as Record<string, unknown>;
             const msg = mapDatabaseMessage(row, [], currentUserId);
             callbacks.onMessageUpdate(msg);
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'message_attachments',
+        },
+        async (payload) => {
+          const attRow = payload.new as Record<string, unknown> | undefined;
+          const msgId = String(attRow?.message_id ?? '');
+          if (!msgId || disposed || !callbacks.onMessageUpdate || !supabase) return;
+
+          let baseRow = knownMessageRowsById.get(msgId);
+          if (!baseRow) {
+            const { data } = await supabase
+              .from('messages')
+              .select(
+                'id, conversation_id, sender_id, message_type, client_message_id, reply_to_message_id, body, ciphertext, encryption_nonce, encryption_version, created_at, edited_at, deleted_at'
+              )
+              .eq('id', msgId)
+              .eq('conversation_id', conversationId)
+              .maybeSingle();
+            if (!data || disposed) return;
+            baseRow = data as Record<string, unknown>;
+            knownMessageRowsById.set(msgId, baseRow);
+          }
+
+          if (baseRow.deleted_at) return;
+          const { byMessageId, signedUrlByPath } = await this.fetchSignedAttachmentsForMessages([
+            msgId,
+          ]);
+          if (disposed) return;
+          const attRows = byMessageId.get(msgId) ?? (attRow ? [attRow] : []);
+          if (attRows.length > 0) {
+            hydratedMessageIds.add(msgId);
+            const hydrated = mapDatabaseMessage(
+              baseRow,
+              [],
+              currentUserId,
+              attRows,
+              signedUrlByPath
+            );
+            callbacks.onMessageUpdate(hydrated);
           }
         }
       )

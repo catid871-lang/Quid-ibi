@@ -125,6 +125,10 @@ export interface StatusViewerEntry {
   viewedAt: number;
 }
 
+export type StatusViewVisibility = 'private' | 'public';
+
+export type StatusAudience = 'everyone' | 'contacts' | 'contacts_except' | 'custom';
+
 export interface StatusItem {
   id: string;
   authorId: string;
@@ -133,8 +137,17 @@ export interface StatusItem {
   caption?: string;
   backgroundToken: 'violet' | 'pink' | 'turquoise' | 'night';
   mediaVariant?: 'kinshasa' | 'studio' | 'sunset' | 'neon';
+  storagePath?: string;
+  mediaUrl?: string;
+  mediaError?: string;
+  isMediaLoading?: boolean;
   createdAt: number;
   expiresAt: number;
+  audience?: StatusAudience;
+  excludedUserIds?: string[];
+  allowedUserIds?: string[];
+  viewsVisibility?: StatusViewVisibility;
+  viewCount?: number;
   viewers: StatusViewerEntry[];
   viewedByMe: boolean;
 }
@@ -153,7 +166,11 @@ export interface PrivacySettings {
   lastSeenVisibility: VisibilityScope;
   onlineVisibility: VisibilityScope;
   phoneDiscoverability: boolean;
-  statusVisibility: 'contacts' | 'selected' | 'everyone';
+  statusVisibility: StatusAudience | 'selected';
+  statusAudience: StatusAudience;
+  statusExcludedUserIds: string[];
+  statusAllowedUserIds: string[];
+  statusViewsVisibility?: StatusViewVisibility;
   discoverableByHandle: boolean;
   messageRequestsEnabled: boolean;
 }

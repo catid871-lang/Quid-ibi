@@ -79,6 +79,7 @@ interface SettingsScreensProps {
   onLogout?: () => Promise<void> | void;
   onResetDemo: () => void;
   onShowToast: (msg: string, tone?: 'success' | 'info' | 'warning') => void;
+  onOpenStatusPrivacyModal?: () => void;
 }
 
 const SETTINGS_COPY: Record<
@@ -455,6 +456,7 @@ export const SettingsDetailView: React.FC<SettingsScreensProps> = ({
   onLogout,
   onResetDemo,
   onShowToast,
+  onOpenStatusPrivacyModal,
 }) => {
   const [editName, setEditName] = useState(currentUser.displayName);
   const [editBio, setEditBio] = useState(currentUser.bio);
@@ -1175,32 +1177,68 @@ export const SettingsDetailView: React.FC<SettingsScreensProps> = ({
               />
             </div>
 
-            <div className="p-4 rounded-3xl bg-[#ECE8F8] dark:bg-[#ECE8F8]/10 space-y-2.5">
-              <p className="text-xs font-semibold text-[#7C4DFF]">
-                Qui voit mes statuts 24h ? (préférence locale)
-              </p>
-              <div className="flex gap-2">
-                {(['contacts', 'everyone', 'selected'] as const).map((opt) => (
+            <div className="p-4 rounded-3xl bg-[#ECE8F8] dark:bg-[#ECE8F8]/10 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-xs font-semibold text-[#7C4DFF]">
+                    Confidentialité des statuts 24h
+                  </p>
+                  <p className="text-[11px] text-[#1B1530]/65 dark:text-[#F8F6FF]/65 mt-0.5">
+                    {settings.privacy.statusAudience === 'everyone'
+                      ? 'Tout le monde (hors utilisateurs bloqués)'
+                      : settings.privacy.statusAudience === 'contacts'
+                      ? 'Mes contacts acceptés'
+                      : settings.privacy.statusAudience === 'contacts_except'
+                      ? `Mes contacts sauf (${settings.privacy.statusExcludedUserIds?.length ?? 0} exclus)`
+                      : `Partager uniquement avec (${settings.privacy.statusAllowedUserIds?.length ?? 0} autorisés)`}
+                    {' · '}
+                    {settings.privacy.statusViewsVisibility === 'public'
+                      ? 'Vues publiques'
+                      : 'Vues privées'}
+                  </p>
+                </div>
+                {onOpenStatusPrivacyModal && (
+                  <button
+                    type="button"
+                    onClick={onOpenStatusPrivacyModal}
+                    className="px-3 py-1.5 rounded-full bg-[#7C4DFF] text-[#F8F6FF] text-xs font-semibold cursor-pointer"
+                  >
+                    Configurer
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {(['everyone', 'contacts', 'contacts_except', 'custom'] as const).map((opt) => (
                   <button
                     key={opt}
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      if (
+                        opt === 'custom' &&
+                        (settings.privacy.statusAllowedUserIds?.length ?? 0) === 0 &&
+                        onOpenStatusPrivacyModal
+                      ) {
+                        onOpenStatusPrivacyModal();
+                        return;
+                      }
                       void applySettingsUpdate((prev) => ({
                         ...prev,
-                        privacy: { ...prev.privacy, statusVisibility: opt },
-                      }))
-                    }
-                    className={`flex-1 py-2 px-3 rounded-full text-xs font-medium cursor-pointer ${
-                      settings.privacy.statusVisibility === opt
+                        privacy: { ...prev.privacy, statusAudience: opt, statusVisibility: opt },
+                      }));
+                    }}
+                    className={`py-2 px-2 rounded-full text-[11px] font-medium cursor-pointer truncate ${
+                      (settings.privacy.statusAudience ?? 'contacts') === opt
                         ? 'bg-[#7C4DFF] text-[#F8F6FF]'
                         : 'bg-[#F8F6FF] dark:bg-[#1B1530] text-[#1B1530] dark:text-[#F8F6FF]'
                     }`}
                   >
-                    {opt === 'contacts'
-                      ? 'Contacts'
-                      : opt === 'everyone'
+                    {opt === 'everyone'
                       ? 'Tout le monde'
-                      : 'Sélection'}
+                      : opt === 'contacts'
+                      ? 'Contacts'
+                      : opt === 'contacts_except'
+                      ? 'Sauf…'
+                      : 'Uniquement…'}
                   </button>
                 ))}
               </div>

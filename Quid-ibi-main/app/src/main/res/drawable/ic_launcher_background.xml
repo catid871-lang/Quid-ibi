@@ -1,0 +1,25 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Base Night (#1B1530) -->
+    <path
+        android:fillColor="#1B1530"
+        android:pathData="M0,0h108v108h-108z" />
+    <!-- Subtle Violet ambient glow -->
+    <path
+        android:fillAlpha="0.24"
+        android:fillColor="#7C4DFF"
+        android:pathData="M54,10 C78.3,10 98,29.7 98,54 C98,78.3 78.3,98 54,98 C29.7,98 10,78.3 10,54 C10,29.7 29.7,10 54,10 Z" />
+    <!-- Subtle Turquoise corner aura -->
+    <path
+        android:fillAlpha="0.14"
+        android:fillColor="#2EE6C5"
+        android:pathData="M86,0 L108,0 L108,42 C92,38 82,22 86,0 Z" />
+    <!-- Subtle Pink lower corner aura -->
+    <path
+        android:fillAlpha="0.14"
+        android:fillColor="#FF4F9A"
+        android:pathData="M0,72 C18,74 30,88 32,108 L0,108 Z" />
+</vector>

@@ -153,7 +153,7 @@ const ALLOWED_BY_EXTENSION: Record<string, AllowedFileDescriptor> = {
     canonicalMime: 'image/heic',
     kind: 'image',
     maxBytes: MAX_IMAGE_BYTES,
-    acceptedMimes: ['image/heic', 'image/heif'],
+    acceptedMimes: ['image/heic', 'image/heif', 'image/heic-sequence', 'image/heif-sequence'],
     magicKind: 'iso_bmff_image',
   },
   heif: {
@@ -161,7 +161,7 @@ const ALLOWED_BY_EXTENSION: Record<string, AllowedFileDescriptor> = {
     canonicalMime: 'image/heif',
     kind: 'image',
     maxBytes: MAX_IMAGE_BYTES,
-    acceptedMimes: ['image/heif', 'image/heic'],
+    acceptedMimes: ['image/heif', 'image/heic', 'image/heif-sequence', 'image/heic-sequence'],
     magicKind: 'iso_bmff_image',
   },
   avif: {
@@ -179,7 +179,7 @@ const ALLOWED_BY_EXTENSION: Record<string, AllowedFileDescriptor> = {
     canonicalMime: 'video/mp4',
     kind: 'video',
     maxBytes: MAX_VIDEO_BYTES,
-    acceptedMimes: ['video/mp4', 'video/quicktime', 'audio/mp4'],
+    acceptedMimes: ['video/mp4', 'video/quicktime', 'video/3gpp', 'video/x-m4v', 'audio/mp4'],
     magicKind: 'video_mp4',
   },
   m4v: {
@@ -187,7 +187,7 @@ const ALLOWED_BY_EXTENSION: Record<string, AllowedFileDescriptor> = {
     canonicalMime: 'video/mp4',
     kind: 'video',
     maxBytes: MAX_VIDEO_BYTES,
-    acceptedMimes: ['video/mp4', 'video/x-m4v'],
+    acceptedMimes: ['video/mp4', 'video/x-m4v', 'video/quicktime'],
     magicKind: 'video_mp4',
   },
   mov: {
@@ -195,7 +195,7 @@ const ALLOWED_BY_EXTENSION: Record<string, AllowedFileDescriptor> = {
     canonicalMime: 'video/quicktime',
     kind: 'video',
     maxBytes: MAX_VIDEO_BYTES,
-    acceptedMimes: ['video/quicktime', 'video/mp4'],
+    acceptedMimes: ['video/quicktime', 'video/mp4', 'video/x-m4v'],
     magicKind: 'video_mp4',
   },
   webm: {
@@ -211,7 +211,7 @@ const ALLOWED_BY_EXTENSION: Record<string, AllowedFileDescriptor> = {
     canonicalMime: 'video/3gpp',
     kind: 'video',
     maxBytes: MAX_VIDEO_BYTES,
-    acceptedMimes: ['video/3gpp', 'audio/3gpp'],
+    acceptedMimes: ['video/3gpp', 'video/3gp', 'video/mp4', 'audio/3gpp'],
     magicKind: 'video_mp4',
   },
 
@@ -399,12 +399,16 @@ const MIME_TO_DEFAULT_EXTENSION: Record<string, string> = {
   'image/webp': 'webp',
   'image/gif': 'gif',
   'image/heic': 'heic',
+  'image/heic-sequence': 'heic',
   'image/heif': 'heif',
+  'image/heif-sequence': 'heif',
   'image/avif': 'avif',
   'video/mp4': 'mp4',
+  'video/x-m4v': 'm4v',
   'video/quicktime': 'mov',
   'video/webm': 'webm',
   'video/3gpp': '3gp',
+  'video/3gp': '3gp',
   'audio/webm': 'webm',
   'audio/mp4': 'm4a',
   'audio/x-m4a': 'm4a',
@@ -590,10 +594,12 @@ export function verifyMagicBytesForDescriptor(
         ? { valid: true }
         : { valid: false, reason: 'En-tête image HEIC/AVIF invalide.' };
 
-    case 'video_mp4':
-      return readAsciiSlice(bytes, 4, 4) === 'ftyp'
+    case 'video_mp4': {
+      const box = readAsciiSlice(bytes, 4, 4);
+      return box === 'ftyp' || box === 'moov' || box === 'wide' || box === 'mdat' || box === 'free' || box === 'skip'
         ? { valid: true }
         : { valid: false, reason: 'En-tête vidéo MP4/MOV/3GP invalide.' };
+    }
 
     case 'video_webm':
       // WebM/MKV EBML (1A 45 DF A3) or OGG fallback for recorded streams
@@ -672,7 +678,7 @@ export interface ChatFileValidationResult {
   kind?: ChatMediaKind;
   extension?: string;
   mimeType?: string;
-  messageType?: 'voice' | 'image' | 'video' | 'file';
+  messageType?: 'audio' | 'image' | 'video' | 'file';
   originalFilename?: string;
   byteSize?: number;
   error?: string;
@@ -718,16 +724,38 @@ export function validateChatAttachmentMetadata(
     };
   }
 
-  // Handle voice recordings saved as audio/webm or video/webm explicitly
+  // Handle voice recordings saved as audio/webm, video/webm, audio/x-matroska, audio/mp4, or audio/ogg
   let resolvedKind: ChatMediaKind = options?.forceVoice ? 'voice' : descriptor.kind;
   let canonicalMime = descriptor.canonicalMime;
   if (options?.forceVoice) {
-    if (rawMime === 'audio/webm' || ext === 'webm') {
+    if (
+      rawMime === 'audio/webm' ||
+      rawMime === 'video/webm' ||
+      rawMime === 'audio/x-matroska' ||
+      ext === 'webm'
+    ) {
       canonicalMime = 'audio/webm';
-    } else if (rawMime === 'audio/mp4' || ext === 'mp4' || ext === 'm4a') {
+    } else if (
+      rawMime === 'audio/mp4' ||
+      rawMime === 'video/mp4' ||
+      rawMime === 'audio/x-m4a' ||
+      rawMime === 'audio/m4a' ||
+      ext === 'mp4' ||
+      ext === 'm4a'
+    ) {
       canonicalMime = 'audio/mp4';
-    } else if (rawMime === 'audio/ogg' || ext === 'ogg' || ext === 'opus') {
+    } else if (
+      rawMime === 'audio/ogg' ||
+      rawMime === 'application/ogg' ||
+      rawMime === 'audio/opus' ||
+      ext === 'ogg' ||
+      ext === 'opus'
+    ) {
       canonicalMime = 'audio/ogg';
+    } else if (rawMime === 'audio/3gpp' || rawMime === 'video/3gpp' || ext === '3gp') {
+      canonicalMime = 'audio/3gpp';
+    } else if (rawMime === 'audio/aac' || rawMime === 'audio/x-aac' || ext === 'aac') {
+      canonicalMime = 'audio/aac';
     }
   } else if (rawMime && descriptor.acceptedMimes.includes(rawMime)) {
     // Preserve audio/webm if file claims audio/webm
@@ -763,9 +791,9 @@ export function validateChatAttachmentMetadata(
     };
   }
 
-  const messageType: 'voice' | 'image' | 'video' | 'file' =
+  const messageType: 'audio' | 'image' | 'video' | 'file' =
     resolvedKind === 'voice'
-      ? 'voice'
+      ? 'audio'
       : resolvedKind === 'image'
       ? 'image'
       : resolvedKind === 'video'
@@ -783,17 +811,202 @@ export function validateChatAttachmentMetadata(
   };
 }
 
+export function detectMediaExtensionFromMagicBytes(bytes: Uint8Array): string | null {
+  if (bytes.length < 4) return null;
+  if (bytesMatchPrefix(bytes, [0xff, 0xd8, 0xff])) return 'jpg';
+  if (bytesMatchPrefix(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return 'png';
+  if (bytesMatchPrefix(bytes, [0x47, 0x49, 0x46, 0x38])) return 'gif';
+  if (bytesMatchPrefix(bytes, [0x52, 0x49, 0x46, 0x46]) && readAsciiSlice(bytes, 8, 4) === 'WEBP') {
+    return 'webp';
+  }
+  if (bytesMatchPrefix(bytes, [0x1a, 0x45, 0xdf, 0xa3])) return 'webm';
+
+  const box = readAsciiSlice(bytes, 4, 4);
+  if (box === 'ftyp') {
+    const brand = readAsciiSlice(bytes, 8, 4).toLowerCase();
+    if (brand === 'heic' || brand === 'heix' || brand === 'hevc' || brand === 'hevx') return 'heic';
+    if (brand === 'mif1' || brand === 'msf1' || brand === 'heif') return 'heif';
+    if (brand === 'avif') return 'avif';
+    if (brand === 'qt  ') return 'mov';
+    if (brand.startsWith('3gp') || brand.startsWith('3g2')) return '3gp';
+    return 'mp4';
+  }
+  if (box === 'moov' || box === 'wide' || box === 'mdat' || box === 'free') {
+    return 'mov';
+  }
+  return null;
+}
+
+export interface SafeFileReadResult {
+  buffer?: ArrayBuffer;
+  errorCode?: 'empty_file' | 'file_inaccessible' | 'read_failed';
+  error?: string;
+}
+
+function readViaFileReader(blob: Blob): Promise<ArrayBuffer> {
+  return new Promise((resolve, reject) => {
+    if (typeof FileReader === 'undefined') {
+      reject(new Error('FileReader unavailable'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('FileReader returned non-ArrayBuffer result'));
+      }
+    };
+    reader.onerror = () => {
+      reject(reader.error ?? new Error('FileReader failed'));
+    };
+    reader.onabort = () => {
+      reject(new Error('FileReader aborted'));
+    };
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+function classifyFileReadError(err: unknown): {
+  errorCode: 'file_inaccessible' | 'read_failed';
+  error: string;
+} {
+  const name =
+    err && typeof err === 'object' && 'name' in err
+      ? String((err as { name?: unknown }).name ?? '')
+      : '';
+  const msg =
+    err && typeof err === 'object' && 'message' in err
+      ? String((err as { message?: unknown }).message ?? '')
+      : '';
+  const lower = `${name} ${msg}`.toLowerCase();
+
+  if (
+    lower.includes('notreadable') ||
+    lower.includes('notfound') ||
+    lower.includes('security') ||
+    lower.includes('permission') ||
+    lower.includes('content://')
+  ) {
+    return {
+      errorCode: 'file_inaccessible',
+      error:
+        'Fichier inaccessible sur cet appareil (permission expirée ou fichier distant). Sélectionne-le à nouveau depuis ta galerie.',
+    };
+  }
+  return {
+    errorCode: 'read_failed',
+    error:
+      'Échec de lecture du fichier sur cet appareil. Vérifie qu’il est bien téléchargé localement puis réessaie.',
+  };
+}
+
+export async function readFileAsArrayBufferSafe(file: Blob): Promise<SafeFileReadResult> {
+  let lastErr: unknown = null;
+
+  if (typeof file.arrayBuffer === 'function') {
+    try {
+      const buf = await file.arrayBuffer();
+      if (buf && buf.byteLength > 0) {
+        return { buffer: buf };
+      }
+      if (buf && buf.byteLength === 0) {
+        return { errorCode: 'empty_file', error: 'Le fichier sélectionné est vide (0 octet).' };
+      }
+    } catch (err) {
+      lastErr = err;
+      if (typeof console !== 'undefined') {
+        console.warn('[QUID IBI Media] arrayBuffer() failed, attempting FileReader fallback:', err);
+      }
+    }
+  }
+
+  if (typeof FileReader !== 'undefined') {
+    try {
+      const buf = await readViaFileReader(file);
+      if (buf && buf.byteLength > 0) {
+        return { buffer: buf };
+      }
+      if (buf && buf.byteLength === 0) {
+        return { errorCode: 'empty_file', error: 'Le fichier sélectionné est vide (0 octet).' };
+      }
+    } catch (err) {
+      lastErr = err;
+      if (typeof console !== 'undefined') {
+        console.warn('[QUID IBI Media] FileReader fallback failed, attempting Response fallback:', err);
+      }
+    }
+  }
+
+  if (typeof Response !== 'undefined') {
+    try {
+      const buf = await new Response(file).arrayBuffer();
+      if (buf && buf.byteLength > 0) {
+        return { buffer: buf };
+      }
+      if (buf && buf.byteLength === 0) {
+        return { errorCode: 'empty_file', error: 'Le fichier sélectionné est vide (0 octet).' };
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  if (typeof console !== 'undefined' && lastErr) {
+    console.error('[QUID IBI Media] All local file read methods failed:', lastErr);
+  }
+  return classifyFileReadError(lastErr);
+}
+
 export async function validateChatAttachmentFile(
   file: File | Blob,
   options?: { name?: string; forceVoice?: boolean; prebufferedBytes?: ArrayBuffer }
 ): Promise<ChatFileValidationResult & { buffer?: ArrayBuffer }> {
   const fileName =
     options?.name ?? (file instanceof File ? file.name : undefined) ?? 'media';
+  const extFromName = getFileExtension(fileName);
+  const rawMime = stripMimeParameters(file.type);
+
+  // Immediately read bytes safely when prebufferedBytes isn't provided, or when MIME/extension is missing (common for Android content:// picks)
+  let buffer: ArrayBuffer | undefined = options?.prebufferedBytes;
+  if (!buffer) {
+    const readRes = await readFileAsArrayBufferSafe(file);
+    if (!readRes.buffer) {
+      return {
+        valid: false,
+        error:
+          readRes.error ??
+          'Échec de lecture du fichier sur cet appareil. Réessaie en sélectionnant à nouveau le fichier.',
+      };
+    }
+    buffer = readRes.buffer;
+  }
+
+  if (buffer.byteLength <= 0) {
+    return { valid: false, error: 'Le fichier sélectionné est vide (0 octet).' };
+  }
+
+  const headBytes = new Uint8Array(buffer.slice(0, Math.min(4096, buffer.byteLength)));
+
+  // Infer extension from magic bytes when Android gallery/picker omits filename extension & MIME type
+  let resolvedFileName = fileName;
+  let resolvedMime = file.type;
+  if (!extFromName && (!rawMime || rawMime === 'application/octet-stream')) {
+    const detectedExt = detectMediaExtensionFromMagicBytes(headBytes);
+    if (detectedExt) {
+      resolvedFileName = `${fileName}.${detectedExt}`;
+      resolvedMime = ALLOWED_BY_EXTENSION[detectedExt]?.canonicalMime ?? resolvedMime;
+    }
+  }
+
+  const effectiveSize =
+    Number.isFinite(file.size) && file.size > 0 ? file.size : buffer.byteLength;
+
   const metaCheck = validateChatAttachmentMetadata(
     {
-      name: fileName,
-      type: file.type,
-      size: file.size,
+      name: resolvedFileName,
+      type: resolvedMime,
+      size: effectiveSize,
     },
     { forceVoice: options?.forceVoice }
   );
@@ -802,27 +1015,11 @@ export async function validateChatAttachmentFile(
     return metaCheck;
   }
 
-  let buffer: ArrayBuffer;
-  try {
-    buffer = options?.prebufferedBytes ?? (await file.arrayBuffer());
-  } catch {
-    return {
-      valid: false,
-      error:
-        'Impossible de lire le fichier sur cet appareil. Réessaie en sélectionnant à nouveau le fichier.',
-    };
-  }
-
-  if (buffer.byteLength <= 0) {
-    return { valid: false, error: 'Le fichier sélectionné est vide.' };
-  }
-
   const descriptor = ALLOWED_BY_EXTENSION[metaCheck.extension];
   if (!descriptor) {
-    return { valid: false, error: 'Format de fichier non reconnu.' };
+    return { valid: false, error: 'Format non pris en charge.' };
   }
 
-  const headBytes = new Uint8Array(buffer.slice(0, Math.min(4096, buffer.byteLength)));
   const magic = verifyMagicBytesForDescriptor(headBytes, descriptor);
   if (!magic.valid) {
     return {
@@ -905,6 +1102,43 @@ export function selectSupportedVoiceRecorderMimeType(
   return null;
 }
 
+export function resolveVoiceExtensionAndMime(
+  recorderMimeType?: string | null,
+  selectedCodec?: RecorderCodecChoice | null
+): { extension: string; storageMimeType: string } {
+  const clean = stripMimeParameters(recorderMimeType);
+  if (clean.includes('ogg') || clean.includes('opus')) {
+    if (!clean.includes('webm') && !clean.includes('matroska')) {
+      return { extension: 'ogg', storageMimeType: 'audio/ogg' };
+    }
+  }
+  if (clean.includes('mp4') || clean.includes('m4a')) {
+    return { extension: 'm4a', storageMimeType: 'audio/mp4' };
+  }
+  if (clean.includes('aac')) {
+    return { extension: 'aac', storageMimeType: 'audio/aac' };
+  }
+  if (clean.includes('3gp')) {
+    return { extension: '3gp', storageMimeType: 'audio/3gpp' };
+  }
+  if (clean.includes('webm') || clean.includes('matroska')) {
+    return { extension: 'webm', storageMimeType: 'audio/webm' };
+  }
+  if (clean.includes('wav')) {
+    return { extension: 'wav', storageMimeType: 'audio/wav' };
+  }
+  if (clean.includes('mpeg') || clean.includes('mp3')) {
+    return { extension: 'mp3', storageMimeType: 'audio/mpeg' };
+  }
+  if (selectedCodec) {
+    return {
+      extension: selectedCodec.extension,
+      storageMimeType: selectedCodec.storageMimeType,
+    };
+  }
+  return { extension: 'webm', storageMimeType: 'audio/webm' };
+}
+
 export function inferAttachmentKindFromMetadata(params: {
   mimeType?: string | null;
   fileName?: string | null;
@@ -951,3 +1185,17 @@ export function computeWaveformPeaks(samples: number[], barCount = 20): number[]
   }
   return result;
 }
+
+export type VoiceComposerPhase = 'idle' | 'recording' | 'preparing_voice' | 'voice_preview';
+
+export function resolveVoiceComposerPhase(state: {
+  isRecording: boolean;
+  isPreparingVoice: boolean;
+  hasVoiceDraft: boolean;
+}): VoiceComposerPhase {
+  if (state.isRecording) return 'recording';
+  if (state.isPreparingVoice) return 'preparing_voice';
+  if (state.hasVoiceDraft) return 'voice_preview';
+  return 'idle';
+}
+

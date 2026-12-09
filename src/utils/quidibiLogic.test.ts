@@ -45,6 +45,8 @@ import {
   buildChatMediaStoragePath,
   computeWaveformPeaks,
   formatFileSize,
+  resolveVoiceComposerPhase,
+  resolveVoiceExtensionAndMime,
   sanitizeStorageFileName,
   selectSupportedVoiceRecorderMimeType,
   stripMimeParameters,
@@ -1827,7 +1829,7 @@ test('validateChatAttachmentFile enforces allowlist, magic bytes, and blocks dan
   assert.equal(validVoice.valid, true);
   assert.equal(validVoice.kind, 'voice');
   assert.equal(validVoice.mimeType, 'audio/webm');
-  assert.equal(validVoice.messageType, 'voice');
+  assert.equal(validVoice.messageType, 'audio');
 
   // 6. Block dangerous extensions (.apk, .exe, .html, .svg, .sh, .js)
   for (const name of ['app.apk', 'setup.exe', 'page.html', 'vec.svg', 'run.sh', 'script.js']) {
@@ -2109,7 +2111,7 @@ test('fetchMessages hydrates message_attachments with signed private URLs and me
                       id: 'msg-voice-1',
                       conversation_id: convId,
                       sender_id: peer,
-                      message_type: 'voice',
+                      message_type: 'audio',
                       client_message_id: 'cmsg-1',
                       reply_to_message_id: null,
                       body: null,
@@ -2175,7 +2177,7 @@ test('fetchMessages hydrates message_attachments with signed private URLs and me
 
   assert.equal(res.messages.length, 1);
   const voiceMsg = res.messages[0];
-  assert.equal(voiceMsg.messageType, 'voice');
+  assert.equal(voiceMsg.messageType, 'audio');
   assert.equal(voiceMsg.voiceNote?.durationSec, 4);
   assert.equal(voiceMsg.voiceNote?.byteSize, 18400);
   assert.equal(voiceMsg.voiceNote?.signedUrl, `https://signed.example/${voicePath}?token=ok`);
@@ -2186,7 +2188,7 @@ test('fetchMessages hydrates message_attachments with signed private URLs and me
       id: 'msg-voice-1',
       conversation_id: convId,
       sender_id: peer,
-      message_type: 'voice',
+      message_type: 'audio',
       client_message_id: 'cmsg-1',
       body: null,
       created_at: '2026-12-05T09:00:00.000Z',
@@ -2197,4 +2199,1213 @@ test('fetchMessages hydrates message_attachments with signed private URLs and me
   const merged = mergeIncomingMessage([voiceMsg], realtimeInitial);
   assert.equal(merged.length, 1);
   assert.equal(merged[0].voiceNote?.signedUrl, `https://signed.example/${voicePath}?token=ok`);
+});
+
+test('resolveVoiceExtensionAndMime and validateChatAttachmentFile normalize container MIME quirks for voice notes', async () => {
+  assert.deepEqual(resolveVoiceExtensionAndMime('video/webm;codecs=opus', null), {
+    extension: 'webm',
+    storageMimeType: 'audio/webm',
+  });
+  assert.deepEqual(resolveVoiceExtensionAndMime('audio/x-matroska', null), {
+    extension: 'webm',
+    storageMimeType: 'audio/webm',
+  });
+  assert.deepEqual(resolveVoiceExtensionAndMime('audio/mp4;codecs=mp4a.40.2', null), {
+    extension: 'm4a',
+    storageMimeType: 'audio/mp4',
+  });
+  assert.deepEqual(resolveVoiceExtensionAndMime('application/ogg', null), {
+    extension: 'ogg',
+    storageMimeType: 'audio/ogg',
+  });
+  assert.deepEqual(
+    resolveVoiceExtensionAndMime('', {
+      recorderMimeType: 'audio/mp4',
+      storageMimeType: 'audio/mp4',
+      extension: 'm4a',
+    }),
+    {
+      extension: 'm4a',
+      storageMimeType: 'audio/mp4',
+    }
+  );
+
+  const ebmlBytes = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]);
+  const videoWebmBlob = new Blob([ebmlBytes], { type: 'video/webm;codecs=opus' });
+  const checkedWebm = await validateChatAttachmentFile(videoWebmBlob, {
+    name: 'vocal_rec.webm',
+    forceVoice: true,
+  });
+  assert.equal(checkedWebm.valid, true);
+  assert.equal(checkedWebm.kind, 'voice');
+  assert.equal(checkedWebm.messageType, 'audio');
+  assert.equal(checkedWebm.mimeType, 'audio/webm');
+
+  const mkvBlob = new Blob([ebmlBytes], { type: 'audio/x-matroska' });
+  const checkedMkv = await validateChatAttachmentFile(mkvBlob, {
+    name: 'vocal_android.webm',
+    forceVoice: true,
+  });
+  assert.equal(checkedMkv.valid, true);
+  assert.equal(checkedMkv.mimeType, 'audio/webm');
+  assert.equal(checkedMkv.messageType, 'audio');
+
+  const ftypBytes = new Uint8Array([
+    0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20,
+  ]);
+  const m4aBlob = new Blob([ftypBytes], { type: 'audio/x-m4a' });
+  const checkedM4a = await validateChatAttachmentFile(m4aBlob, {
+    name: 'vocal_ios.m4a',
+    forceVoice: true,
+  });
+  assert.equal(checkedM4a.valid, true);
+  assert.equal(checkedM4a.kind, 'voice');
+  assert.equal(checkedM4a.mimeType, 'audio/mp4');
+  assert.equal(checkedM4a.messageType, 'audio');
+});
+
+test('sendMediaMessage persists voice message_type=audio, duration_ms, signed voiceNote and supports idempotent retry without duplicates', async () => {
+  const convId = '11111111-1111-4111-8111-111111111111';
+  const senderId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const clientMsgId = '22222222-2222-4222-8222-222222222222';
+  const ebmlBytes = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]);
+  const voiceBlob = new Blob([ebmlBytes], { type: 'video/webm;codecs=opus' });
+
+  const insertedMessagePayloads: Record<string, unknown>[] = [];
+  const insertedAttachmentPayloads: Record<string, unknown>[] = [];
+  const removedStoragePaths: string[] = [];
+  let failMessageInsertOnce = true;
+
+  const mockClient = {
+    from: (table: string) => {
+      if (table === 'messages') {
+        return {
+          insert: (payload: Record<string, unknown>) => {
+            insertedMessagePayloads.push(payload);
+            return {
+              select: () => ({
+                single: async () => {
+                  if (failMessageInsertOnce) {
+                    failMessageInsertOnce = false;
+                    return {
+                      data: null,
+                      error: { code: '08006', message: 'Erreur réseau temporaire' },
+                    };
+                  }
+                  return {
+                    data: {
+                      id: 'msg-v-99',
+                      ...payload,
+                      created_at: '2026-12-05T10:15:00.000Z',
+                      edited_at: null,
+                      deleted_at: null,
+                    },
+                    error: null,
+                  };
+                },
+              }),
+            };
+          },
+        };
+      }
+      if (table === 'message_attachments') {
+        return {
+          insert: (payload: Record<string, unknown>) => {
+            insertedAttachmentPayloads.push(payload);
+            return {
+              select: () => ({
+                single: async () => ({
+                  data: {
+                    id: 'att-v-99',
+                    ...payload,
+                    created_at: '2026-12-05T10:15:00.200Z',
+                  },
+                  error: null,
+                }),
+              }),
+            };
+          },
+        };
+      }
+      throw new Error(`Unexpected table ${table}`);
+    },
+  };
+
+  const deps = {
+    client: mockClient as unknown as NonNullable<
+      Parameters<typeof messagingService.sendMediaMessage>[1]
+    >['client'],
+    uploadMedia: async () => ({
+      ok: true,
+      storagePath: `${convId}/${senderId}/${clientMsgId}_vocal_test.webm`,
+      mimeType: 'audio/webm',
+      originalFilename: 'vocal_test.webm',
+      byteSize: ebmlBytes.byteLength,
+      extension: 'webm',
+      kind: 'voice' as const,
+      messageType: 'audio' as const,
+      signedUrl: `https://signed.example/${convId}/${senderId}/${clientMsgId}_vocal_test.webm?tok=v1`,
+    }),
+    removeMedia: async (storagePath: string) => {
+      removedStoragePaths.push(storagePath);
+      return { ok: true };
+    },
+  };
+
+  // Attempt 1 fails on messages insert -> cleans orphan storage object
+  const firstAttempt = await messagingService.sendMediaMessage(
+    {
+      conversationId: convId,
+      senderId,
+      file: voiceBlob,
+      prebufferedBytes: ebmlBytes.buffer,
+      originalFilename: 'vocal_test.webm',
+      clientMessageId: clientMsgId,
+      forceVoice: true,
+      durationMs: 4200,
+      waveform: [30, 55, 80, 45],
+    },
+    deps
+  );
+
+  assert.equal(firstAttempt.message, undefined);
+  assert.match(firstAttempt.error ?? '', /Erreur réseau temporaire/);
+  assert.deepEqual(removedStoragePaths, [`${convId}/${senderId}/${clientMsgId}_vocal_test.webm`]);
+
+  // Attempt 2 retries with SAME clientMessageId -> succeeds with message_type='audio' and 1 attachment
+  const retryAttempt = await messagingService.sendMediaMessage(
+    {
+      conversationId: convId,
+      senderId,
+      file: voiceBlob,
+      prebufferedBytes: ebmlBytes.buffer,
+      originalFilename: 'vocal_test.webm',
+      clientMessageId: clientMsgId,
+      forceVoice: true,
+      durationMs: 4200,
+      waveform: [30, 55, 80, 45],
+    },
+    deps
+  );
+
+  assert.equal(retryAttempt.error, undefined);
+  assert.equal(insertedMessagePayloads.length, 2);
+  assert.equal(insertedMessagePayloads[1].message_type, 'audio');
+  assert.equal(insertedMessagePayloads[1].client_message_id, clientMsgId);
+  assert.equal(insertedMessagePayloads[1].encryption_version, 0);
+  assert.equal(insertedAttachmentPayloads.length, 1);
+  assert.equal(insertedAttachmentPayloads[0].mime_type, 'audio/webm');
+  assert.equal(insertedAttachmentPayloads[0].duration_ms, 4200);
+  assert.equal(retryAttempt.message?.messageType, 'audio');
+  assert.equal(retryAttempt.message?.voiceNote?.durationSec, 4);
+  assert.match(retryAttempt.message?.voiceNote?.signedUrl ?? '', /vocal_test\.webm\?tok=v1/);
+});
+
+test('resolveVoiceComposerPhase transitions through preparing_voice and voice_preview without returning to idle before explicit send', () => {
+  assert.equal(
+    resolveVoiceComposerPhase({
+      isRecording: false,
+      isPreparingVoice: false,
+      hasVoiceDraft: false,
+    }),
+    'idle'
+  );
+  assert.equal(
+    resolveVoiceComposerPhase({
+      isRecording: true,
+      isPreparingVoice: false,
+      hasVoiceDraft: false,
+    }),
+    'recording'
+  );
+  assert.equal(
+    resolveVoiceComposerPhase({
+      isRecording: false,
+      isPreparingVoice: true,
+      hasVoiceDraft: false,
+    }),
+    'preparing_voice'
+  );
+  assert.equal(
+    resolveVoiceComposerPhase({
+      isRecording: false,
+      isPreparingVoice: false,
+      hasVoiceDraft: true,
+    }),
+    'voice_preview'
+  );
+});
+
+test('statusService: mapStatusRow correctly computes viewedByMe, expiresAt, and formats real-time viewers', async () => {
+  const { mapStatusRow } = await import('../services/statusService');
+  const now = Date.now();
+  const row = {
+    id: 'b5e40e69-0eb3-470a-9d95-8167f0d06191',
+    user_id: 'a1111111-1111-4111-8111-111111111111',
+    status_type: 'image' as const,
+    text_content: 'En route pour AI DAY !',
+    background_token: 'turquoise' as const,
+    storage_path: 'statuses/a1111111-1111-4111-8111-111111111111/st_1_media.jpg',
+    audience: 'contacts' as const,
+    allowed_user_ids: null,
+    created_at: new Date(now - 3600000).toISOString(),
+    expires_at: new Date(now + 23 * 3600000).toISOString(),
+  };
+
+  const views = [
+    {
+      status_id: row.id,
+      viewer_id: 'b2222222-2222-4222-8222-222222222222',
+      viewed_at: new Date(now - 1800000).toISOString(),
+    },
+  ];
+
+  // Viewer 1 is peer who viewed it
+  const mappedPeer = mapStatusRow(row, views, 'b2222222-2222-4222-8222-222222222222', 'https://example.com/signed.jpg');
+  assert.equal(mappedPeer.id, row.id);
+  assert.equal(mappedPeer.authorId, row.user_id);
+  assert.equal(mappedPeer.kind, 'photo');
+  assert.equal(mappedPeer.mediaUrl, 'https://example.com/signed.jpg');
+  assert.equal(mappedPeer.viewers.length, 1);
+  assert.equal(mappedPeer.viewedByMe, true);
+
+  // Viewer 2 is peer who hasn't viewed it
+  const mappedUnseen = mapStatusRow(row, views, 'c3333333-3333-4333-8333-333333333333', null);
+  assert.equal(mappedUnseen.viewedByMe, false);
+  assert.equal(mappedUnseen.viewers.length, 1);
+
+  // Author itself is always viewedByMe: true
+  const mappedAuthor = mapStatusRow(row, views, row.user_id, 'https://example.com/signed.jpg');
+  assert.equal(mappedAuthor.viewedByMe, true);
+  assert.equal(mappedAuthor.viewers.length, 1);
+});
+
+test('statusService: publishStatus inserts into public.statuses with real schema columns', async () => {
+  const { statusService } = await import('../services/statusService');
+  let insertedData: unknown[] = [];
+
+  const mockClient = {
+    auth: {
+      getSession: async () => ({
+        data: {
+          session: {
+            user: { id: 'a1111111-1111-4111-8111-111111111111' },
+          },
+        },
+        error: null,
+      }),
+    },
+    from: (table: string) => {
+      assert.equal(table, 'statuses');
+      return {
+        insert: (data: unknown[]) => {
+          insertedData.push(...data);
+          return Promise.resolve({ error: null });
+        },
+      };
+    },
+  };
+
+  const res = await statusService.publishStatus(
+    {
+      authorId: 'a1111111-1111-4111-8111-111111111111',
+      kind: 'text',
+      text: 'Premier statut réel en direct de Supabase',
+      backgroundToken: 'night',
+      audience: 'contacts',
+      allowedUserIds: [],
+      excludedUserIds: [],
+    },
+    { client: mockClient as any }
+  );
+
+  assert.equal(res.error, undefined);
+  assert.equal(insertedData.length, 1);
+  const row = insertedData[0] as any;
+  assert.equal(row.user_id, 'a1111111-1111-4111-8111-111111111111');
+  assert.equal(row.status_type, 'text');
+  assert.equal(row.text_content, 'Premier statut réel en direct de Supabase');
+  assert.equal(row.background_token, 'night');
+  assert.equal(row.storage_path, null);
+  assert.equal(row.audience, 'contacts');
+  assert.deepEqual(row.allowed_user_ids, []); // Never null
+
+  // Custom audience with empty list fails validation
+  const emptyCustomRes = await statusService.publishStatus(
+    {
+      authorId: 'a1111111-1111-4111-8111-111111111111',
+      kind: 'text',
+      text: 'Statut custom vide',
+      backgroundToken: 'violet',
+      audience: 'custom',
+      allowedUserIds: [],
+      excludedUserIds: [],
+    },
+    { client: mockClient as any }
+  );
+  assert.equal(emptyCustomRes.ok, false);
+  assert.match(emptyCustomRes.error ?? '', /au moins une personne autorisée/i);
+
+  // Custom audience with valid UUIDs succeeds and populates allowed_user_ids
+  const validUuid = 'b2222222-2222-4222-8222-222222222222';
+  const validCustomRes = await statusService.publishStatus(
+    {
+      authorId: 'a1111111-1111-4111-8111-111111111111',
+      kind: 'text',
+      text: 'Statut custom valide',
+      backgroundToken: 'turquoise',
+      audience: 'custom',
+      allowedUserIds: [validUuid, 'invalid-uuid'],
+      excludedUserIds: [],
+    },
+    { client: mockClient as any }
+  );
+  assert.equal(validCustomRes.ok, true);
+  const customRow = insertedData[1] as any;
+  assert.equal(customRow.audience, 'custom');
+  assert.deepEqual(customRow.allowed_user_ids, [validUuid]); // Invalid UUID filtered out, valid UUID kept
+
+  // Contacts_except audience stores excludedUserIds in allowed_user_ids
+  const excludedUuid = 'c3333333-3333-4333-8333-333333333333';
+  const exceptRes = await statusService.publishStatus(
+    {
+      authorId: 'a1111111-1111-4111-8111-111111111111',
+      kind: 'text',
+      text: 'Statut contacts sauf',
+      backgroundToken: 'night',
+      audience: 'contacts_except',
+      allowedUserIds: [],
+      excludedUserIds: [excludedUuid],
+    },
+    { client: mockClient as any }
+  );
+  assert.equal(exceptRes.ok, true);
+  const exceptRow = insertedData[2] as any;
+  assert.equal(exceptRow.audience, 'contacts_except');
+  assert.deepEqual(exceptRow.allowed_user_ids, [excludedUuid]);
+
+  // Everyone audience stores empty array (never null) and preserves audience = 'everyone'
+  const everyoneRes = await statusService.publishStatus(
+    {
+      authorId: 'a1111111-1111-4111-8111-111111111111',
+      kind: 'text',
+      text: 'Statut public pour tout le monde',
+      backgroundToken: 'pink',
+      audience: 'everyone',
+      allowedUserIds: [],
+      excludedUserIds: [],
+      viewsVisibility: 'public',
+    },
+    { client: mockClient as any }
+  );
+  assert.equal(everyoneRes.ok, true);
+  const everyoneRow = insertedData[3] as any;
+  assert.equal(everyoneRow.audience, 'everyone');
+  assert.deepEqual(everyoneRow.allowed_user_ids, []);
+  assert.equal(everyoneRow.views_visibility, 'public');
+
+  // Photo kind maps to image status_type in DB, and mapStatusRow converts image back to photo kind
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]).buffer;
+  const photoBlob = new Blob([pngBytes], { type: 'image/png' });
+  const photoClient = {
+    ...mockClient,
+    storage: {
+      from: () => ({
+        upload: async () => ({ data: { path: 'path' }, error: null }),
+        createSignedUrl: async () => ({ data: { signedUrl: 'https://example.com/img.png' }, error: null }),
+        remove: async () => ({ data: [], error: null }),
+      }),
+    },
+  };
+
+  const photoRes = await statusService.publishStatus(
+    {
+      authorId: 'a1111111-1111-4111-8111-111111111111',
+      kind: 'photo',
+      text: 'Ma super photo',
+      backgroundToken: 'night',
+      audience: 'contacts',
+      allowedUserIds: [],
+      excludedUserIds: [],
+      file: photoBlob,
+      prebufferedBytes: pngBytes,
+      originalFilename: 'test.png',
+    },
+    { client: photoClient as any }
+  );
+  assert.equal(photoRes.ok, true);
+  const photoDbRow = insertedData[4] as any;
+  assert.equal(photoDbRow.status_type, 'image'); // DB type is image
+  assert.ok(photoDbRow.storage_path);
+
+  // MapStatusRow converts image back to photo kind
+  const { mapStatusRow } = await import('../services/statusService');
+  const mappedStatus = mapStatusRow(photoDbRow, [], 'a1111111-1111-4111-8111-111111111111', 'https://signed.url/img.png');
+  assert.equal(mappedStatus.kind, 'photo');
+  assert.equal(mappedStatus.storagePath, photoDbRow.storage_path);
+  assert.equal(mappedStatus.mediaUrl, 'https://signed.url/img.png');
+});
+
+test('statusService: recordStatusView validates UUIDs and upserts into public.status_views', async () => {
+  const { statusService } = await import('../services/statusService');
+  let upsertedRow: unknown = null;
+
+  const mockClient = {
+    from: (table: string) => {
+      assert.equal(table, 'status_views');
+      return {
+        upsert: (row: unknown, opts: unknown) => {
+          upsertedRow = row;
+          return Promise.resolve({ error: null });
+        },
+      };
+    },
+  };
+
+  // Rejects invalid non-UUIDs
+  const badRes = await statusService.recordStatusView('bad-id', 'bad-user', { client: mockClient as any });
+  assert.equal(badRes.ok, false);
+  assert.equal(upsertedRow, null);
+
+  // Accepts valid UUIDs
+  const goodRes = await statusService.recordStatusView(
+    'a1111111-1111-4111-8111-111111111111',
+    'b2222222-2222-4222-8222-222222222222',
+    { client: mockClient as any }
+  );
+  assert.equal(goodRes.ok, true);
+  assert.equal((upsertedRow as any).status_id, 'a1111111-1111-4111-8111-111111111111');
+  assert.equal((upsertedRow as any).viewer_id, 'b2222222-2222-4222-8222-222222222222');
+});
+
+test('statusService: publishStatus uploads -> inserts DB row -> THEN signs URL, handles video, cleans up on SQL failure, and surfaces post-insert signing errors', async () => {
+  const { statusService, STATUS_MEDIA_BUCKET } = await import('../services/statusService');
+  const authorId = 'a1111111-1111-4111-8111-111111111111';
+  const mp4Bytes = new Uint8Array([
+    0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32,
+  ]).buffer;
+  const mp4Blob = new Blob([mp4Bytes], { type: 'video/mp4' });
+
+  // 1. Strict order check on video status publication + post-insert signed URL success
+  const ops: string[] = [];
+  let uploadedBucket = '';
+  let uploadedPath = '';
+  let insertedVideoRow: any = null;
+
+  const videoClient = {
+    auth: {
+      getSession: async () => ({
+        data: { session: { user: { id: authorId } } },
+        error: null,
+      }),
+    },
+    storage: {
+      from: (bucket: string) => {
+        uploadedBucket = bucket;
+        return {
+          upload: async (path: string) => {
+            ops.push('1:upload');
+            uploadedPath = path;
+            return { data: { path }, error: null };
+          },
+          createSignedUrl: async (path: string) => {
+            ops.push('3:createSignedUrl');
+            assert.equal(path, uploadedPath);
+            return { data: { signedUrl: `https://signed.example/${path}` }, error: null };
+          },
+          remove: async () => ({ data: [], error: null }),
+        };
+      },
+    },
+    from: (table: string) => {
+      assert.equal(table, 'statuses');
+      return {
+        insert: async (rows: unknown[]) => {
+          ops.push('2:db_insert');
+          insertedVideoRow = rows[0];
+          return { error: null };
+        },
+      };
+    },
+  };
+
+  const videoRes = await statusService.publishStatus(
+    {
+      authorId,
+      kind: 'video',
+      text: '',
+      backgroundToken: 'night',
+      audience: 'contacts',
+      allowedUserIds: [],
+      excludedUserIds: [],
+      file: mp4Blob,
+      prebufferedBytes: mp4Bytes,
+      originalFilename: 'clip_kinshasa.mp4',
+    },
+    { client: videoClient as any }
+  );
+
+  assert.equal(videoRes.ok, true);
+  assert.equal(videoRes.warning, undefined);
+  assert.equal(uploadedBucket, STATUS_MEDIA_BUCKET);
+  assert.deepEqual(ops, ['1:upload', '2:db_insert', '3:createSignedUrl']);
+  assert.equal(insertedVideoRow.status_type, 'video');
+  assert.equal(insertedVideoRow.text_content, null);
+  assert.ok(insertedVideoRow.storage_path.startsWith(`${authorId}/`));
+  assert.equal(videoRes.status?.kind, 'video');
+  assert.equal(videoRes.status?.mediaUrl, `https://signed.example/${uploadedPath}`);
+
+  // 2. Post-insert signed URL error must NOT be masked
+  const signFailClient = {
+    auth: {
+      getSession: async () => ({
+        data: { session: { user: { id: authorId } } },
+        error: null,
+      }),
+    },
+    storage: {
+      from: () => ({
+        upload: async (path: string) => ({ data: { path }, error: null }),
+        createSignedUrl: async () => ({
+          data: null,
+          error: { statusCode: '404', message: 'Object not found' },
+        }),
+        remove: async () => ({ data: [], error: null }),
+      }),
+    },
+    from: () => ({
+      insert: async () => ({ error: null }),
+    }),
+  };
+
+  const signFailRes = await statusService.publishStatus(
+    {
+      authorId,
+      kind: 'video',
+      text: 'Test erreur URL',
+      backgroundToken: 'night',
+      audience: 'contacts',
+      allowedUserIds: [],
+      excludedUserIds: [],
+      file: mp4Blob,
+      prebufferedBytes: mp4Bytes,
+      originalFilename: 'clip.mp4',
+    },
+    { client: signFailClient as any }
+  );
+
+  assert.equal(signFailRes.ok, true);
+  assert.match(signFailRes.warning ?? '', /introuvable|Object not found/i);
+  assert.equal(signFailRes.status?.mediaUrl, undefined);
+  assert.match(signFailRes.status?.mediaError ?? '', /introuvable|Object not found/i);
+
+  // 3. DB insert failure rolls back ONLY uploaded author-owned file in quiibi-status-media
+  const cleanedPaths: string[] = [];
+  const sqlFailClient = {
+    auth: {
+      getSession: async () => ({
+        data: { session: { user: { id: authorId } } },
+        error: null,
+      }),
+    },
+    storage: {
+      from: (bucket: string) => {
+        assert.equal(bucket, STATUS_MEDIA_BUCKET);
+        return {
+          upload: async (path: string) => ({ data: { path }, error: null }),
+          createSignedUrl: async () => {
+            throw new Error('createSignedUrl must not run after failed SQL insert');
+          },
+          remove: async (paths: string[]) => {
+            cleanedPaths.push(...paths);
+            return { data: [], error: null };
+          },
+        };
+      },
+    },
+    from: () => ({
+      insert: async () => ({
+        error: { code: '23514', message: 'violates check constraint statuses_content_check' },
+      }),
+    }),
+  };
+
+  const sqlFailRes = await statusService.publishStatus(
+    {
+      authorId,
+      kind: 'video',
+      text: 'SQL fail',
+      backgroundToken: 'night',
+      audience: 'contacts',
+      allowedUserIds: [],
+      excludedUserIds: [],
+      file: mp4Blob,
+      prebufferedBytes: mp4Bytes,
+      originalFilename: 'clip.mp4',
+    },
+    { client: sqlFailClient as any }
+  );
+
+  assert.equal(sqlFailRes.ok, false);
+  assert.match(sqlFailRes.error ?? '', /statuses_content_check/i);
+  assert.equal(cleanedPaths.length, 1);
+  assert.ok(cleanedPaths[0].startsWith(`${authorId}/`));
+});
+
+test('statusService: createSignedStatusMediaUrls inspects per-item batch results, retries missing items individually, and classifies errors cleanly', async () => {
+  const {
+    createSignedStatusMediaUrlDetailed,
+    createSignedStatusMediaUrls,
+    STATUS_MEDIA_BUCKET,
+  } = await import('../services/statusService');
+
+  const pathOk = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/s1_media.jpg';
+  const pathRecovered = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/s2_media.mp4';
+  const pathMissing = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/s3_media.jpg';
+  const pathForbidden = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/s4_media.jpg';
+
+  const singleCalls: string[] = [];
+  const bucketsCalled: string[] = [];
+
+  const mockClient = {
+    storage: {
+      from: (bucket: string) => {
+        bucketsCalled.push(bucket);
+        return {
+          createSignedUrls: async (paths: string[]) => ({
+            // Global error is null even though individual items failed or are missing!
+            error: null,
+            data: paths.map((p) => {
+              if (p === pathOk) {
+                return { path: p, signedUrl: 'https://signed.example/s1.jpg?t=ok', error: null };
+              }
+              if (p === pathRecovered) {
+                return { path: p, signedUrl: null, error: 'Temporary batch glitch' };
+              }
+              if (p === pathMissing) {
+                return { path: p, signedUrl: null, error: 'Object not found' };
+              }
+              // pathForbidden omitted or invalid URL
+              return { path: p, signedUrl: '', error: null };
+            }),
+          }),
+          createSignedUrl: async (p: string) => {
+            singleCalls.push(p);
+            if (p === pathRecovered) {
+              return { data: { signedUrl: 'https://signed.example/s2.mp4?t=recovered' }, error: null };
+            }
+            if (p === pathMissing) {
+              return { data: null, error: { statusCode: 404, message: 'NoSuchKey: Object not found' } };
+            }
+            if (p === pathForbidden) {
+              return { data: null, error: { statusCode: 403, message: 'new row violates row-level security' } };
+            }
+            return { data: null, error: { message: 'Unknown' } };
+          },
+        };
+      },
+    },
+  };
+
+  const results = await createSignedStatusMediaUrls(mockClient as any, [
+    pathOk,
+    pathRecovered,
+    pathMissing,
+    pathForbidden,
+    '../invalid-path',
+  ]);
+
+  // Must strictly target quiibi-status-media and NEVER mix with quiibi-chat-media
+  assert.ok(bucketsCalled.every((b) => b === STATUS_MEDIA_BUCKET));
+
+  // Unresolved paths were individually retried, pathOk was NOT needlessly retried
+  assert.equal(singleCalls.includes(pathOk), false);
+  assert.deepEqual(new Set(singleCalls), new Set([pathRecovered, pathMissing, pathForbidden]));
+
+  assert.equal(results.get(pathOk)?.signedUrl, 'https://signed.example/s1.jpg?t=ok');
+  assert.equal(results.get(pathRecovered)?.signedUrl, 'https://signed.example/s2.mp4?t=recovered');
+
+  assert.equal(results.get(pathMissing)?.signedUrl, null);
+  assert.equal(results.get(pathMissing)?.errorCode, 'not_found');
+
+  assert.equal(results.get(pathForbidden)?.signedUrl, null);
+  assert.equal(results.get(pathForbidden)?.errorCode, 'permission_denied');
+
+  assert.equal(results.get('../invalid-path')?.signedUrl, null);
+  assert.equal(results.get('../invalid-path')?.errorCode, 'invalid_path');
+
+  // Detailed single check for HTTP 401
+  const unauthClient = {
+    storage: {
+      from: () => ({
+        createSignedUrl: async () => ({
+          data: null,
+          error: { statusCode: 401, message: 'JWT expired' },
+        }),
+      }),
+    },
+  };
+  const unauthRes = await createSignedStatusMediaUrlDetailed(unauthClient as any, pathOk);
+  assert.equal(unauthRes.signedUrl, null);
+  assert.equal(unauthRes.errorCode, 'unauthorized');
+});
+
+test('statusService: validateAndPrepareStatusMedia aligns with quiibi-status-media bucket without breaking chat media validation', async () => {
+  const { validateAndPrepareStatusMedia } = await import('../services/statusService');
+
+  const jpgBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).buffer;
+  const heicBytes = new Uint8Array([
+    0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63,
+  ]).buffer;
+  const movBytes = new Uint8Array([
+    0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x71, 0x74, 0x20, 0x20,
+  ]).buffer;
+
+  // 1. Safe conversion of HEIC photo to JPEG when decoder succeeds
+  const converted = await validateAndPrepareStatusMedia(
+    new Blob([heicBytes], { type: 'image/heic' }),
+    'photo',
+    {
+      name: 'photo.heic',
+      prebufferedBytes: heicBytes,
+      convertImage: async () => jpgBytes,
+    }
+  );
+  assert.equal(converted.valid, true);
+  assert.equal(converted.mimeType, 'image/jpeg');
+  assert.equal(converted.extension, 'jpg');
+  assert.equal(converted.convertedFrom, 'image/heic');
+
+  // 2. Clean rejection of HEIC when device/browser cannot decode to JPEG
+  const unconvertible = await validateAndPrepareStatusMedia(
+    new Blob([heicBytes], { type: 'image/heic' }),
+    'photo',
+    {
+      name: 'photo.heic',
+      prebufferedBytes: heicBytes,
+      convertImage: async () => null,
+    }
+  );
+  assert.equal(unconvertible.valid, false);
+  assert.match(unconvertible.error ?? '', /image\/heic/i);
+
+  // 3. Clean rejection of MOV video for statuses (quiibi-status-media accepts video/mp4 only)
+  const movForStatus = await validateAndPrepareStatusMedia(
+    new Blob([movBytes], { type: 'video/quicktime' }),
+    'video',
+    {
+      name: 'clip.mov',
+      prebufferedBytes: movBytes,
+    }
+  );
+  assert.equal(movForStatus.valid, false);
+  assert.match(movForStatus.error ?? '', /video\/quicktime|MP4/i);
+
+  // 4. Shared chat validator still accepts MOV for chat attachments (no regression!)
+  const movForChat = await validateChatAttachmentFile(
+    new Blob([movBytes], { type: 'video/quicktime' }),
+    {
+      name: 'clip.mov',
+      prebufferedBytes: movBytes,
+    }
+  );
+  assert.equal(movForChat.valid, true);
+  assert.equal(movForChat.mimeType, 'video/quicktime');
+});
+
+test('statusService: resolveStatusMediaViewState handles missing URL, load error, active loading, and photo->video transitions', async () => {
+  const { resolveStatusMediaViewState } = await import('../services/statusService');
+  const storagePath = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/s1_media.jpg';
+
+  // Absent mediaUrl MUST resolve to missing_url (never infinite loading)
+  const missing = resolveStatusMediaViewState({
+    kind: 'photo',
+    storagePath,
+    mediaUrl: undefined,
+    mediaError: 'Fichier média introuvable dans le stockage privé (Object not found).',
+  });
+  assert.equal(missing.phase, 'missing_url');
+  assert.equal(missing.canRetry, true);
+  assert.match(missing.errorMessage ?? '', /Object not found/i);
+
+  // Photo with valid URL -> ready
+  const photoReady = resolveStatusMediaViewState({
+    kind: 'photo',
+    storagePath,
+    mediaUrl: 'https://signed.example/photo.jpg',
+    domLoadError: false,
+  });
+  assert.equal(photoReady.phase, 'ready');
+
+  // Photo onError -> load_error with retry available
+  const photoErr = resolveStatusMediaViewState({
+    kind: 'photo',
+    storagePath,
+    mediaUrl: 'https://signed.example/photo.jpg',
+    domLoadError: true,
+  });
+  assert.equal(photoErr.phase, 'load_error');
+  assert.equal(photoErr.canRetry, true);
+
+  // Switching to a video status with valid URL & reset domLoadError -> ready
+  const videoReady = resolveStatusMediaViewState({
+    kind: 'video',
+    storagePath: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/s2_media.mp4',
+    mediaUrl: 'https://signed.example/video.mp4',
+    domLoadError: false,
+  });
+  assert.equal(videoReady.phase, 'ready');
+
+  // Retrying transitions cleanly to loading
+  const retrying = resolveStatusMediaViewState({
+    kind: 'video',
+    storagePath: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/s2_media.mp4',
+    mediaUrl: undefined,
+    isRetrying: true,
+  });
+  assert.equal(retrying.phase, 'loading');
+});
+
+test('status helpers: formatStatusRemainingTime and shouldUseCoverForStatusMedia handle portrait vs wide ratios cleanly', async () => {
+  const { formatStatusRemainingTime } = await import('../utils/quidibiLogic');
+  const { shouldUseCoverForStatusMedia } = await import('../components/ui/QIStatusViewer');
+
+  const now = 1_700_000_000_000;
+  assert.equal(formatStatusRemainingTime(now - 1000, now), 'Expiré');
+  assert.equal(formatStatusRemainingTime(now + 45_000, now), '1 min restante');
+  assert.equal(formatStatusRemainingTime(now + 25 * 60_000, now), '25 min restantes');
+  assert.equal(formatStatusRemainingTime(now + 5 * 3_600_000, now), '5h restantes');
+
+  // Vertical 9:16 & square 1:1 fill edge-to-edge with object-cover on portrait screen
+  assert.equal(shouldUseCoverForStatusMedia(1080, 1920, 9 / 16), true);
+  assert.equal(shouldUseCoverForStatusMedia(1080, 1080, 9 / 16), true);
+  // Wide 16:9 landscape uses object-contain + blurred backdrop on portrait screen to avoid excessive cropping
+  assert.equal(shouldUseCoverForStatusMedia(1920, 1080, 9 / 16), false);
+});
+
+test('statusService: view statistics default to private, allow owner-only post-publish public toggle, and never leak visitor IDs', async () => {
+  const { getStatusViewStatsForViewer, statusService } = await import('../services/statusService');
+
+  const ownerId = '11111111-1111-4111-8111-111111111111';
+  const visitorA = '22222222-2222-4222-8222-222222222222';
+  const visitorB = '33333333-3333-4333-8333-333333333333';
+  const statusId = '44444444-4444-4444-8444-444444444444';
+
+  const statusRows = [
+    {
+      id: statusId,
+      user_id: ownerId,
+      status_type: 'image' as const,
+      text_content: 'Coucher de soleil à Kinshasa',
+      background_token: 'night' as const,
+      storage_path: `${ownerId}/${statusId}_media.jpg`,
+      audience: 'contacts' as const,
+      allowed_user_ids: [],
+      views_visibility: 'private' as 'private' | 'public',
+      created_at: new Date(Date.now() - 300_000).toISOString(),
+      expires_at: new Date(Date.now() + 80_000_000).toISOString(),
+    },
+  ];
+  const viewRows = [
+    { status_id: statusId, viewer_id: visitorA, viewed_at: new Date().toISOString() },
+    { status_id: statusId, viewer_id: visitorB, viewed_at: new Date().toISOString() },
+  ];
+
+  const makeMockClient = (sessionUserId: string) => ({
+    auth: {
+      getSession: async () => ({
+        data: { session: { user: { id: sessionUserId } } },
+        error: null,
+      }),
+    },
+    rpc: async (fnName: string, args: { p_status_ids: string[] }) => {
+      assert.equal(fnName, 'get_public_status_view_counts');
+      const results = args.p_status_ids
+        .map((sid) => statusRows.find((r) => r.id === sid && r.views_visibility === 'public'))
+        .filter(Boolean)
+        .map((r) => ({
+          status_id: r!.id,
+          view_count: viewRows.filter((v) => v.status_id === r!.id).length,
+        }));
+      return { data: results, error: null };
+    },
+    storage: {
+      from: () => ({
+        createSignedUrls: async (paths: string[]) => ({
+          data: paths.map((p) => ({ path: p, signedUrl: `https://signed.example/${p}`, error: null })),
+          error: null,
+        }),
+      }),
+    },
+    from: (table: string) => {
+      if (table === 'statuses') {
+        return {
+          select: () => ({
+            gt: () => ({
+              order: async () => ({ data: statusRows.map((r) => ({ ...r })), error: null }),
+            }),
+          }),
+          update: (patch: { views_visibility?: 'private' | 'public' }) => ({
+            eq: (col1: string, val1: string) => ({
+              eq: (col2: string, val2: string) => ({
+                select: () => ({
+                  maybeSingle: async () => {
+                    const row = statusRows.find(
+                      (r) =>
+                        (col1 === 'id' ? r.id === val1 : r.user_id === val1) &&
+                        (col2 === 'user_id' ? r.user_id === val2 : r.id === val2)
+                    );
+                    if (!row) return { data: null, error: null };
+                    if (patch.views_visibility) {
+                      row.views_visibility = patch.views_visibility;
+                    }
+                    return { data: { id: row.id, views_visibility: row.views_visibility }, error: null };
+                  },
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'status_views') {
+        return {
+          select: () => ({
+            in: async (_col: string, ids: string[]) => ({
+              data: viewRows.filter((v) => ids.includes(v.status_id)),
+              error: null,
+            }),
+            eq: (_col: string, viewer: string) => ({
+              in: async (_col2: string, ids: string[]) => ({
+                data: viewRows
+                  .filter((v) => v.viewer_id === viewer && ids.includes(v.status_id))
+                  .map((v) => ({ status_id: v.status_id })),
+                error: null,
+              }),
+            }),
+          }),
+        };
+      }
+      throw new Error(`Unexpected table ${table}`);
+    },
+  });
+
+  // 1. Owner sees count AND full viewer list even when views are private
+  const ownerFetchPrivate = await statusService.fetchActiveStatuses(ownerId, {
+    client: makeMockClient(ownerId) as any,
+  });
+  const ownerItemPrivate = ownerFetchPrivate.statuses[0];
+  const ownerStatsPrivate = getStatusViewStatsForViewer(ownerItemPrivate, ownerId);
+  assert.equal(ownerStatsPrivate.isOwner, true);
+  assert.equal(ownerStatsPrivate.viewsVisibility, 'private');
+  assert.equal(ownerStatsPrivate.canSeeCount, true);
+  assert.equal(ownerStatsPrivate.canSeeViewersList, true);
+  assert.equal(ownerStatsPrivate.viewCount, 2);
+  assert.equal(ownerStatsPrivate.viewers.length, 2);
+
+  // 2. Visitor A sees NO count and NO viewer list when views are private
+  const visitorFetchPrivate = await statusService.fetchActiveStatuses(visitorA, {
+    client: makeMockClient(visitorA) as any,
+  });
+  const visitorItemPrivate = visitorFetchPrivate.statuses[0];
+  assert.equal(visitorItemPrivate.viewedByMe, true);
+  assert.deepEqual(visitorItemPrivate.viewers, []);
+  const visitorStatsPrivate = getStatusViewStatsForViewer(visitorItemPrivate, visitorA);
+  assert.equal(visitorStatsPrivate.canSeeCount, false);
+  assert.equal(visitorStatsPrivate.canSeeViewersList, false);
+  assert.equal(visitorStatsPrivate.viewCount, null);
+  assert.deepEqual(visitorStatsPrivate.viewers, []);
+
+  // 3. Non-owner CANNOT toggle views visibility
+  const nonOwnerToggle = await statusService.updateStatusViewsVisibility(
+    statusId,
+    ownerId,
+    'public',
+    { client: makeMockClient(visitorA) as any }
+  );
+  assert.equal(nonOwnerToggle.ok, false);
+
+  // 4. Owner toggles views to 'public' AFTER publication
+  const ownerTogglePublic = await statusService.updateStatusViewsVisibility(
+    statusId,
+    ownerId,
+    'public',
+    { client: makeMockClient(ownerId) as any }
+  );
+  assert.equal(ownerTogglePublic.ok, true);
+  assert.equal(ownerTogglePublic.viewsVisibility, 'public');
+
+  // 5. Visitor now sees ONLY aggregate count (2), while visitor list remains completely private ([])
+  const visitorFetchPublic = await statusService.fetchActiveStatuses(visitorA, {
+    client: makeMockClient(visitorA) as any,
+  });
+  const visitorItemPublic = visitorFetchPublic.statuses[0];
+  assert.deepEqual(visitorItemPublic.viewers, []);
+  const visitorStatsPublic = getStatusViewStatsForViewer(visitorItemPublic, visitorA);
+  assert.equal(visitorStatsPublic.canSeeCount, true);
+  assert.equal(visitorStatsPublic.canSeeViewersList, false);
+  assert.equal(visitorStatsPublic.viewCount, 2);
+  assert.deepEqual(visitorStatsPublic.viewers, []);
+
+  // 6. Owner toggles back to 'private' -> visitor loses count visibility again
+  const ownerToggleBack = await statusService.updateStatusViewsVisibility(
+    statusId,
+    ownerId,
+    'private',
+    { client: makeMockClient(ownerId) as any }
+  );
+  assert.equal(ownerToggleBack.ok, true);
+  const visitorFetchReverted = await statusService.fetchActiveStatuses(visitorA, {
+    client: makeMockClient(visitorA) as any,
+  });
+  const visitorStatsReverted = getStatusViewStatsForViewer(
+    visitorFetchReverted.statuses[0],
+    visitorA
+  );
+  assert.equal(visitorStatsReverted.canSeeCount, false);
+  assert.equal(visitorStatsReverted.viewCount, null);
+});
+
+test('statusService: synchronizes directly with migrated views_visibility schema and uses get_public_status_view_counts exclusively for public counts', async () => {
+  const { statusService } = await import('../services/statusService');
+  const ownerId = '11111111-1111-4111-8111-111111111111';
+  const peerId = '22222222-2222-4222-8222-222222222222';
+  const publicStatusId = '55555555-5555-4555-8555-555555555555';
+  const privateStatusId = '66666666-6666-4666-8666-666666666666';
+
+  // 1. publishStatus sends views_visibility in a single insert without legacy retry fallbacks
+  let insertCalls = 0;
+  const insertFailClient = {
+    auth: {
+      getSession: async () => ({
+        data: { session: { user: { id: ownerId } } },
+        error: null,
+      }),
+    },
+    from: () => ({
+      insert: async (rows: Record<string, unknown>[]) => {
+        insertCalls += 1;
+        assert.equal(rows[0].views_visibility, 'public');
+        return { error: { code: '42501', message: 'violates row-level security policy' } };
+      },
+    }),
+  };
+
+  const failRes = await statusService.publishStatus(
+    {
+      authorId: ownerId,
+      kind: 'text',
+      text: 'Test insertion directe',
+      backgroundToken: 'violet',
+      audience: 'everyone',
+      allowedUserIds: [],
+      excludedUserIds: [],
+      viewsVisibility: 'public',
+    },
+    { client: insertFailClient as any }
+  );
+  assert.equal(failRes.ok, false);
+  assert.equal(insertCalls, 1);
+
+  // 2. fetchActiveStatuses uses get_public_status_view_counts exclusively for non-owner public counts
+  const rpcRequestedIds: string[][] = [];
+  let queriedAllStatusViewsIds: string[] = [];
+
+  const peerClient = {
+    auth: {
+      getSession: async () => ({
+        data: { session: { user: { id: peerId } } },
+        error: null,
+      }),
+    },
+    rpc: async (fnName: string, args: { p_status_ids: string[] }) => {
+      assert.equal(fnName, 'get_public_status_view_counts');
+      rpcRequestedIds.push(args.p_status_ids);
+      return {
+        data: [{ status_id: publicStatusId, view_count: 7 }],
+        error: null,
+      };
+    },
+    from: (table: string) => {
+      if (table === 'statuses') {
+        return {
+          select: () => ({
+            gt: () => ({
+              order: async () => ({
+                data: [
+                  {
+                    id: publicStatusId,
+                    user_id: ownerId,
+                    status_type: 'text',
+                    text_content: 'Public count status',
+                    background_token: 'turquoise',
+                    storage_path: null,
+                    audience: 'everyone',
+                    allowed_user_ids: [],
+                    views_visibility: 'public',
+                    created_at: new Date().toISOString(),
+                    expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+                  },
+                  {
+                    id: privateStatusId,
+                    user_id: ownerId,
+                    status_type: 'text',
+                    text_content: 'Private count status',
+                    background_token: 'night',
+                    storage_path: null,
+                    audience: 'contacts',
+                    allowed_user_ids: [],
+                    views_visibility: 'private',
+                    created_at: new Date().toISOString(),
+                    expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+                  },
+                ],
+                error: null,
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'status_views') {
+        return {
+          select: (cols: string) => ({
+            in: async (_col: string, ids: string[]) => {
+              queriedAllStatusViewsIds.push(...ids);
+              return { data: [], error: null };
+            },
+            eq: (_col: string, viewer: string) => {
+              assert.equal(cols, 'status_id');
+              assert.equal(viewer, peerId);
+              return {
+                in: async () => ({
+                  data: [{ status_id: publicStatusId }],
+                  error: null,
+                }),
+              };
+            },
+          }),
+        };
+      }
+      throw new Error(`Unexpected table ${table}`);
+    },
+  };
+
+  const fetched = await statusService.fetchActiveStatuses(peerId, {
+    client: peerClient as any,
+  });
+
+  // Never queries nominative status_views for another user's statuses
+  assert.deepEqual(queriedAllStatusViewsIds, []);
+  // RPC is called strictly with the public non-owner status ID
+  assert.deepEqual(rpcRequestedIds, [[publicStatusId]]);
+
+  const publicItem = fetched.statuses.find((s) => s.id === publicStatusId);
+  const privateItem = fetched.statuses.find((s) => s.id === privateStatusId);
+  assert.equal(publicItem?.audience, 'everyone');
+  assert.equal(publicItem?.viewsVisibility, 'public');
+  assert.equal(publicItem?.viewCount, 7);
+  assert.deepEqual(publicItem?.viewers, []);
+
+  assert.equal(privateItem?.viewsVisibility, 'private');
+  assert.equal(privateItem?.viewCount, undefined);
+  assert.deepEqual(privateItem?.viewers, []);
 });

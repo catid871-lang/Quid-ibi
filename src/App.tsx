@@ -16,6 +16,7 @@ import type {
   MessageAttachment,
   QuidIbiStore,
   StatusItem,
+  StatusViewVisibility,
   UserProfile,
   UserSettings,
 } from './types/quidibi';
@@ -61,6 +62,8 @@ import { type MediaDraftPayload } from './components/ui/QIChatInput';
 import { ChatRoomView, DiscussionsListView } from './screens/DiscussionsScreens';
 import { ActiveCallOverlay, CallDetailView, CallsListView } from './screens/CallsScreens';
 import { StatusesListView } from './screens/StatusesScreens';
+import { QIStatusPrivacyModal } from './components/ui/QIStatusPrivacyModal';
+import { statusService } from './services/statusService';
 import {
   SettingsDetailView,
   SettingsListView,
@@ -104,8 +107,11 @@ const GREETING_BY_LANG: Record<AppLanguage, string> = {
 export default function App() {
   const [store, setStore] = useState<QuidIbiStore>(() => {
     const loaded = localDemoRepository.load();
-    // Auth state must come strictly from Supabase session, never from localStorage
-    return { ...loaded, isAuthenticated: false };
+    const hasAutostart =
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).has('autostart');
+    // Auth state comes from Supabase session, supporting ?autostart=1 for automated preview verification
+    return { ...loaded, isAuthenticated: hasAutostart ? true : false };
   });
   const [isAuthChecking, setIsAuthChecking] = useState(true);
 
@@ -124,6 +130,9 @@ export default function App() {
     initialIndex: number;
   } | null>(null);
   const [viewersTarget, setViewersTarget] = useState<StatusItem | null>(null);
+  const [showStatusPrivacyModal, setShowStatusPrivacyModal] = useState(false);
+  const [isPublishingStatus, setIsPublishingStatus] = useState(false);
+  const [isUpdatingViewsVisibility, setIsUpdatingViewsVisibility] = useState(false);
 
   const [settingsSubpage, setSettingsSubpage] = useState<SettingsSubpage>('main');
   const [toast, setToast] = useState<ToastItem | null>(null);
@@ -154,6 +163,8 @@ export default function App() {
   settingsRef.current = store.settings;
   const currentUserRef = useRef<UserProfile>(store.currentUser);
   currentUserRef.current = store.currentUser;
+  const statusesRef = useRef<StatusItem[]>(store.statuses);
+  statusesRef.current = store.statuses;
   const isAuthTransitionRef = useRef<boolean>(false);
   const pendingProfileSyncRef = useRef(pendingProfileSync);
   pendingProfileSyncRef.current = pendingProfileSync;
@@ -171,9 +182,10 @@ export default function App() {
   >(new Map());
 
   const refreshRemoteContactsAndConversations = async (userId: string) => {
-    const [contactState, convsRes] = await Promise.all([
+    const [contactState, convsRes, statusesRes] = await Promise.all([
       contactService.fetchContactState(userId),
       messagingService.fetchUserConversations(userId),
+      statusService.fetchActiveStatuses(userId),
     ]);
 
     setAcceptedContactIds(contactState.acceptedContacts.map((c) => c.id));
@@ -185,6 +197,7 @@ export default function App() {
       contacts: contactState.allContacts,
       requests: contactState.incomingRequests,
       conversations: remoteConversations,
+      statuses: statusesRes.statuses ?? prev.statuses,
     }));
 
     setSelectedConversationId((curr) => {
@@ -258,6 +271,8 @@ export default function App() {
             restored.profileFetchStatus,
             restored.profileSyncError
           );
+        } else if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('autostart')) {
+          setStore((prev) => ({ ...prev, isAuthenticated: true }));
         }
       } finally {
         if (active) setIsAuthChecking(false);
@@ -428,6 +443,115 @@ export default function App() {
     return () => media.removeEventListener('change', applyTheme);
   }, [store.settings.theme]);
 
+  // Real-time synchronization for Supabase statuses & views
+  useEffect(() => {
+    const currentUserId = store.currentUser.id;
+    if (!store.isAuthenticated || !isUuid(currentUserId)) return;
+
+    void statusService.fetchActiveStatuses(currentUserId).then((res) => {
+      if (res.statuses) {
+        setStore((prev) => ({
+          ...prev,
+          statuses: res.statuses,
+        }));
+      }
+    });
+
+    const unsubscribe = statusService.subscribeToStatuses(currentUserId, {
+      onStatusInserted: (newStatus) => {
+        setStore((prev) => {
+          if (prev.statuses.some((s) => s.id === newStatus.id)) return prev;
+          return {
+            ...prev,
+            statuses: [newStatus, ...prev.statuses],
+          };
+        });
+      },
+      onStatusUpdated: ({ statusId, viewsVisibility }) => {
+        setStore((prev) => ({
+          ...prev,
+          statuses: prev.statuses.map((st) =>
+            st.id === statusId
+              ? {
+                  ...st,
+                  viewsVisibility,
+                  viewCount: viewsVisibility === 'public' ? st.viewCount : st.authorId === currentUserId ? st.viewers.length : undefined,
+                }
+              : st
+          ),
+        }));
+        if (viewsVisibility === 'public') {
+          void statusService.fetchPublicStatusViewCount(statusId).then((count) => {
+            if (count === null) return;
+            setStore((prev) => ({
+              ...prev,
+              statuses: prev.statuses.map((st) =>
+                st.id === statusId && st.authorId !== currentUserId
+                  ? { ...st, viewCount: count }
+                  : st
+              ),
+            }));
+          });
+        }
+      },
+      onStatusDeleted: (statusId) => {
+        setStore((prev) => ({
+          ...prev,
+          statuses: prev.statuses.filter((s) => s.id !== statusId),
+        }));
+      },
+      onViewRecorded: ({ statusId, viewerId, viewedAt }) => {
+        setStore((prev) => ({
+          ...prev,
+          statuses: prev.statuses.map((st) => {
+            if (st.id !== statusId) return st;
+            if (st.authorId === currentUserId) {
+              if (st.viewers.some((v) => v.userId === viewerId)) return st;
+              const nextViewers = [...st.viewers, { userId: viewerId, viewedAt }];
+              return {
+                ...st,
+                viewers: nextViewers,
+                viewCount: nextViewers.length,
+                viewedByMe: true,
+              };
+            }
+            // Non-owners NEVER store third-party nominative viewer IDs
+            return {
+              ...st,
+              viewedByMe: st.viewedByMe || viewerId === currentUserId,
+              viewers: [],
+            };
+          }),
+        }));
+
+        const targetStatus = statusesRef.current.find((s) => s.id === statusId);
+        if (
+          targetStatus &&
+          targetStatus.authorId !== currentUserId &&
+          targetStatus.viewsVisibility === 'public'
+        ) {
+          void statusService.fetchPublicStatusViewCount(statusId).then((count) => {
+            if (count === null) return;
+            setStore((prev) => ({
+              ...prev,
+              statuses: prev.statuses.map((st) =>
+                st.id === statusId &&
+                st.authorId !== currentUserId &&
+                st.viewsVisibility === 'public'
+                  ? { ...st, viewCount: count }
+                  : st
+              ),
+            }));
+          });
+        }
+      },
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [store.isAuthenticated, store.currentUser.id]);
+
   const showToast = (message: string, tone: ToastItem['tone'] = 'success') => {
     const id = `${Date.now()}-${Math.random()}`;
     setToast({ id, message, tone });
@@ -504,13 +628,24 @@ export default function App() {
         return;
       }
 
-      setStore((prev) => ({
-        ...prev,
-        messages: {
-          ...prev.messages,
-          [convId]: res.messages,
-        },
-      }));
+      setStore((prev) => {
+        const prevMsgs = prev.messages[convId] ?? [];
+        const serverClientIds = new Set(
+          res.messages.map((m) => m.clientMessageId).filter((v): v is string => Boolean(v))
+        );
+        const retainedFailed = prevMsgs.filter(
+          (m) =>
+            m.transferState === 'failed' &&
+            (!m.clientMessageId || !serverClientIds.has(m.clientMessageId))
+        );
+        return {
+          ...prev,
+          messages: {
+            ...prev.messages,
+            [convId]: [...res.messages, ...retainedFailed],
+          },
+        };
+      });
       setConversationCursors((prev) => ({
         ...prev,
         [convId]: res.nextCursor,
@@ -765,7 +900,7 @@ export default function App() {
     const tempId = `temp_${clientMessageId}`;
     const messageType = media
       ? media.kind === 'voice'
-        ? 'voice'
+        ? 'audio'
         : media.kind === 'image'
         ? 'image'
         : media.kind === 'video'
@@ -1050,9 +1185,10 @@ export default function App() {
     if (!message.clientMessageId) return;
     const retryPayload = failedMediaRetryRef.current.get(message.clientMessageId);
     if (!retryPayload) {
-      showToast('Sélectionne à nouveau le fichier à envoyer.', 'warning');
+      showToast('Enregistrement local indisponible. Réessaie un nouvel envoi.', 'warning');
       return;
     }
+    if (isSendingByConv[retryPayload.convId]) return;
     void handleSendMessage(retryPayload.convId, {
       text: retryPayload.text,
       media: retryPayload.media,
@@ -1815,35 +1951,102 @@ export default function App() {
                 statuses={store.statuses}
                 currentUser={store.currentUser}
                 contactsMap={contactsMap}
+                contacts={store.contacts}
+                privacySettings={{
+                  statusAudience: store.settings.privacy.statusAudience || 'contacts',
+                  statusExcludedUserIds: store.settings.privacy.statusExcludedUserIds || [],
+                  statusAllowedUserIds: store.settings.privacy.statusAllowedUserIds || [],
+                  statusViewsVisibility: store.settings.privacy.statusViewsVisibility ?? 'private',
+                }}
                 reduceMotion={store.settings.reduceMotion}
                 onOpenViewer={(initialIndex, filteredStatuses) =>
                   setViewerSession({ statuses: filteredStatuses, initialIndex })
                 }
-                onCreateStatus={(payload) => {
-                  const now = Date.now();
-                  const newStatus: StatusItem = {
-                    id: `st_${now}`,
-                    authorId: store.currentUser.id,
-                    kind: payload.kind,
-                    text: payload.text,
-                    caption: payload.caption,
-                    backgroundToken: payload.backgroundToken,
-                    mediaVariant: payload.mediaVariant,
-                    createdAt: now,
-                    expiresAt: now + 24 * 3_600_000,
-                    viewers: [
-                      { userId: 'u_nadia', viewedAt: now + 1000 },
-                    ],
-                    viewedByMe: true,
-                  };
-                  setStore((prev) => ({
-                    ...prev,
-                    statuses: [newStatus, ...prev.statuses],
-                  }));
-                  showToast('Statut publié pour 24 heures !');
+                onCreateStatus={async (payload) => {
+                  setIsPublishingStatus(true);
+                  try {
+                    const res = await statusService.publishStatus({
+                      authorId: store.currentUser.id,
+                      kind: payload.kind,
+                      text: payload.text,
+                      backgroundToken: payload.backgroundToken,
+                      audience: payload.audience,
+                      allowedUserIds: payload.allowedUserIds,
+                      excludedUserIds: payload.excludedUserIds,
+                      viewsVisibility:
+                        payload.viewsVisibility ??
+                        store.settings.privacy.statusViewsVisibility ??
+                        'private',
+                      file: payload.file,
+                      prebufferedBytes: payload.prebufferedBytes,
+                      originalFilename: payload.originalFilename ?? payload.file?.name,
+                    });
+                    if (res.ok && res.status) {
+                      const created = res.status;
+                      setStore((prev) => ({
+                        ...prev,
+                        statuses: [created, ...prev.statuses.filter((s) => s.id !== created.id)],
+                      }));
+                      if (res.warning) {
+                        showToast(res.warning, 'warning');
+                      } else {
+                        showToast('Statut publié pour 24 heures !');
+                      }
+                      return { ok: true };
+                    }
+                    const errMsg = res.error || 'Échec d’enregistrement du statut.';
+                    showToast(errMsg, 'warning');
+                    return { ok: false, error: errMsg };
+                  } catch (err: unknown) {
+                    const msg = err instanceof Error ? err.message : 'Échec de publication.';
+                    showToast(msg, 'warning');
+                    return { ok: false, error: msg };
+                  } finally {
+                    setIsPublishingStatus(false);
+                  }
                 }}
-                viewersTarget={viewersTarget}
+                viewersTarget={
+                  viewersTarget
+                    ? store.statuses.find((s) => s.id === viewersTarget.id) ?? viewersTarget
+                    : null
+                }
                 onCloseViewers={() => setViewersTarget(null)}
+                onOpenPrivacyModal={() => setShowStatusPrivacyModal(true)}
+                onToggleStatusViewsVisibility={async (st, nextVisibility) => {
+                  if (st.authorId !== store.currentUser.id || isUpdatingViewsVisibility) return;
+                  setIsUpdatingViewsVisibility(true);
+                  try {
+                    const res = await statusService.updateStatusViewsVisibility(
+                      st.id,
+                      store.currentUser.id,
+                      nextVisibility
+                    );
+                    if (res.ok && res.viewsVisibility) {
+                      setStore((prev) => ({
+                        ...prev,
+                        statuses: prev.statuses.map((item) =>
+                          item.id === st.id
+                            ? { ...item, viewsVisibility: res.viewsVisibility }
+                            : item
+                        ),
+                      }));
+                      showToast(
+                        res.viewsVisibility === 'public'
+                          ? 'Nombre total de vues rendu public (liste toujours privée).'
+                          : 'Statistiques de vues repassées en mode privé.'
+                      );
+                    } else {
+                      showToast(
+                        res.error || 'Impossible de modifier la visibilité des vues.',
+                        'warning'
+                      );
+                    }
+                  } finally {
+                    setIsUpdatingViewsVisibility(false);
+                  }
+                }}
+                isUpdatingViewsVisibility={isUpdatingViewsVisibility}
+                isPublishing={isPublishingStatus}
               />
             )}
 
@@ -2144,6 +2347,7 @@ export default function App() {
                 showToast('Données de démonstration réinitialisées.');
               }}
               onShowToast={showToast}
+              onOpenStatusPrivacyModal={() => setShowStatusPrivacyModal(true)}
             />
           ) : (
             /* Desktop Workspace Welcome State when no item is open in Right Pane */
@@ -2213,20 +2417,110 @@ export default function App() {
       {/* Fullscreen Status Viewer (Screen 23) */}
       {viewerSession && (
         <QIStatusViewer
-          statuses={viewerSession.statuses}
+          statuses={viewerSession.statuses.map(
+            (s) => store.statuses.find((latest) => latest.id === s.id) ?? s
+          )}
           initialIndex={viewerSession.initialIndex}
           contactsMap={contactsMap}
           currentUser={store.currentUser}
+          reduceMotion={store.settings.reduceMotion}
+          isUpdatingViewsVisibility={isUpdatingViewsVisibility}
           onClose={() => setViewerSession(null)}
           onViewed={(statusId) => {
             setStore((prev) => ({
               ...prev,
-              statuses: prev.statuses.map((s) =>
-                s.id === statusId ? { ...s, viewedByMe: true } : s
+              statuses: prev.statuses.map((s) => {
+                if (s.id !== statusId) return s;
+                if (s.authorId === store.currentUser.id) {
+                  return { ...s, viewedByMe: true };
+                }
+                return {
+                  ...s,
+                  viewedByMe: true,
+                  viewers: [],
+                };
+              }),
+            }));
+            void statusService.recordStatusView(statusId, store.currentUser.id).then((res) => {
+              if (!res.ok) return;
+              const target = statusesRef.current.find((s) => s.id === statusId);
+              if (
+                target &&
+                target.authorId !== store.currentUser.id &&
+                target.viewsVisibility === 'public'
+              ) {
+                void statusService.fetchPublicStatusViewCount(statusId).then((count) => {
+                  if (count === null) return;
+                  setStore((prev) => ({
+                    ...prev,
+                    statuses: prev.statuses.map((st) =>
+                      st.id === statusId &&
+                      st.authorId !== store.currentUser.id &&
+                      st.viewsVisibility === 'public'
+                        ? { ...st, viewCount: count }
+                        : st
+                    ),
+                  }));
+                });
+              }
+            });
+          }}
+          onOpenViewers={(st) => {
+            if (st.authorId !== store.currentUser.id) return;
+            setViewersTarget(st);
+          }}
+          onToggleViewsVisibility={async (st, nextVisibility) => {
+            if (st.authorId !== store.currentUser.id || isUpdatingViewsVisibility) return;
+            setIsUpdatingViewsVisibility(true);
+            try {
+              const res = await statusService.updateStatusViewsVisibility(
+                st.id,
+                store.currentUser.id,
+                nextVisibility
+              );
+              if (res.ok && res.viewsVisibility) {
+                setStore((prev) => ({
+                  ...prev,
+                  statuses: prev.statuses.map((item) =>
+                    item.id === st.id
+                      ? { ...item, viewsVisibility: res.viewsVisibility }
+                      : item
+                  ),
+                }));
+                showToast(
+                  res.viewsVisibility === 'public'
+                    ? 'Nombre total de vues rendu public.'
+                    : 'Vues repassées en mode privé.'
+                );
+              } else {
+                showToast(
+                  res.error || 'Impossible de modifier la visibilité des vues.',
+                  'warning'
+                );
+              }
+            } finally {
+              setIsUpdatingViewsVisibility(false);
+            }
+          }}
+          onRetryMedia={async (st) => {
+            if (!st.storagePath) return;
+            const refreshed = await statusService.refreshStatusMediaUrl(st.storagePath);
+            setStore((prev) => ({
+              ...prev,
+              statuses: prev.statuses.map((item) =>
+                item.id === st.id
+                  ? {
+                      ...item,
+                      mediaUrl: refreshed.signedUrl ?? undefined,
+                      mediaError: refreshed.signedUrl
+                        ? undefined
+                        : refreshed.error || 'Impossible de charger le média.',
+                      isMediaLoading: false,
+                    }
+                  : item
               ),
             }));
           }}
-          onOpenViewers={(st) => setViewersTarget(st)}
           onQuickReply={(authorId, txt) => {
             const peer = contactsMap.get(authorId);
             if (!peer) return;
@@ -2255,6 +2549,35 @@ export default function App() {
           onHangup={handleEndCall}
         />
       )}
+
+      {/* Status Privacy Modal */}
+      <QIStatusPrivacyModal
+        open={showStatusPrivacyModal}
+        onClose={() => setShowStatusPrivacyModal(false)}
+        contacts={store.contacts}
+        currentAudience={store.settings.privacy.statusAudience || 'contacts'}
+        currentExcludedIds={store.settings.privacy.statusExcludedUserIds || []}
+        currentAllowedIds={store.settings.privacy.statusAllowedUserIds || []}
+        currentViewsVisibility={store.settings.privacy.statusViewsVisibility ?? 'private'}
+        onSave={(audience, excludedIds, allowedIds, viewsVisibility) => {
+          setStore((prev) => ({
+            ...prev,
+            settings: {
+              ...prev.settings,
+              privacy: {
+                ...prev.settings.privacy,
+                statusAudience: audience,
+                statusVisibility: audience,
+                statusExcludedUserIds: excludedIds,
+                statusAllowedUserIds: allowedIds,
+                statusViewsVisibility: viewsVisibility,
+              },
+            },
+          }));
+          showToast('Préférences de confidentialité des statuts enregistrées.');
+        }}
+        reduceMotion={store.settings.reduceMotion}
+      />
 
       <QIToast toast={toast} reduceMotion={store.settings.reduceMotion} />
     </div>

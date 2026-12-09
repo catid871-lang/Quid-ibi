@@ -122,10 +122,21 @@ export const QIMessageBubble: React.FC<QIMessageBubbleProps> = ({
   );
 
   useEffect(() => {
-    if (message.voiceNote?.durationSec) {
-      setVoiceTotalSec((prev) =>
-        prev > 0 ? prev : message.voiceNote?.durationSec ?? 0
-      );
+    setVoiceError(null);
+    setIsPlayingVoice(false);
+    setVoiceCurrentSec(0);
+  }, [voiceSrc]);
+
+  useEffect(() => {
+    const nextSec = message.voiceNote?.durationSec ?? 0;
+    if (nextSec > 0) {
+      setVoiceTotalSec((prev) => {
+        const domDur = audioRef.current?.duration;
+        if (domDur && Number.isFinite(domDur) && domDur > 0) {
+          return prev;
+        }
+        return nextSec;
+      });
     }
   }, [message.voiceNote?.durationSec]);
 
@@ -161,8 +172,22 @@ export const QIMessageBubble: React.FC<QIMessageBubbleProps> = ({
       audio.pause();
       setIsPlayingVoice(false);
     } else {
+      if (audio.error || audio.readyState === 0) {
+        audio.load();
+      }
+      if (
+        audio.ended ||
+        (Number.isFinite(audio.duration) &&
+          audio.duration > 0 &&
+          audio.currentTime >= audio.duration - 0.1)
+      ) {
+        audio.currentTime = 0;
+      }
       void audio.play().then(
-        () => setIsPlayingVoice(true),
+        () => {
+          setVoiceError(null);
+          setIsPlayingVoice(true);
+        },
         () => {
           setIsPlayingVoice(false);
           setVoiceError('Format audio non lisible sur cet appareil.');
@@ -371,17 +396,29 @@ export const QIMessageBubble: React.FC<QIMessageBubbleProps> = ({
             <div className="py-1 min-w-[215px]">
               {voiceSrc && (
                 <audio
+                  key={voiceSrc}
                   ref={audioRef}
                   src={voiceSrc}
                   preload="metadata"
                   onLoadedMetadata={(ev) => {
+                    setVoiceError(null);
                     const dur = ev.currentTarget.duration;
                     if (Number.isFinite(dur) && dur > 0) {
                       setVoiceTotalSec(Math.max(1, Math.round(dur)));
                     }
                   }}
+                  onCanPlay={() => setVoiceError(null)}
                   onTimeUpdate={(ev) => {
-                    setVoiceCurrentSec(ev.currentTarget.currentTime);
+                    const cur = ev.currentTarget.currentTime;
+                    if (Number.isFinite(cur)) {
+                      setVoiceCurrentSec(cur);
+                    }
+                    const dur = ev.currentTarget.duration;
+                    if (Number.isFinite(dur) && dur > 0) {
+                      setVoiceTotalSec((prev) =>
+                        prev > 0 ? prev : Math.max(1, Math.round(dur))
+                      );
+                    }
                   }}
                   onEnded={() => {
                     setIsPlayingVoice(false);

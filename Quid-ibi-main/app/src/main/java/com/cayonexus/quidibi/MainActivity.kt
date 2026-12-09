@@ -33,8 +33,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Call
-import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -79,6 +79,7 @@ import com.cayonexus.quidibi.data.SupabaseRealtimeClient
 import com.cayonexus.quidibi.data.TransferState
 import com.cayonexus.quidibi.media.AudioPlayerController
 import com.cayonexus.quidibi.media.VoiceRecorderManager
+import com.cayonexus.quidibi.push.PushTokenSync
 import com.cayonexus.quidibi.ui.CameraCaptureMode
 import com.cayonexus.quidibi.ui.CameraXCaptureScreen
 import com.cayonexus.quidibi.ui.ChatComposerBar
@@ -134,10 +135,17 @@ class MainActivity : ComponentActivity() {
                 )
             ) {
                 QuidIbiApp(api, store) { userId ->
+                    lifecycleScope.launch {
+                        PushTokenSync.syncPendingToken(applicationContext, userId) { uid, tok ->
+                            api.registerDevice(uid, tok)
+                        }
+                    }
                     runCatching {
                         FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
                             lifecycleScope.launch {
-                                runCatching { api.registerDevice(userId, token) }
+                                PushTokenSync.syncToken(applicationContext, userId, token) { uid, tok ->
+                                    api.registerDevice(uid, tok)
+                                }
                             }
                         }
                     }
@@ -215,6 +223,7 @@ private fun QuidIbiApp(
     LaunchedEffect(profile?.id, isOnline) {
         val p = profile ?: return@LaunchedEffect
         if (!isOnline) return@LaunchedEffect
+        onUserReady(p.id)
         runCatching { api.conversations(p.id) }
             .onSuccess { conversations = it }
             .onFailure { error = it.message }
@@ -259,9 +268,10 @@ private fun QuidIbiApp(
                                 messages + incoming
                             }
                             if (incoming.messageType != "text" && incoming.attachment == null) {
-                                for (delayMs in listOf(180L, 600L, 1400L)) {
+                                val msgTypeMap = mapOf(incoming.id to incoming.messageType)
+                                for (delayMs in listOf(180L, 600L, 1400L, 2600L)) {
                                     delay(delayMs)
-                                    val hydrated = api.fetchAttachmentsForMessageIds(listOf(incoming.id))[incoming.id]
+                                    val hydrated = api.fetchAttachmentsForMessageIds(listOf(incoming.id), msgTypeMap)[incoming.id]
                                     if (hydrated != null) {
                                         messages = messages.map { m ->
                                             if (m.id == incoming.id) m.copy(attachment = hydrated) else m
@@ -274,7 +284,9 @@ private fun QuidIbiApp(
                     },
                     onAttachmentInserted = { msgId ->
                         scope.launch {
-                            val hydrated = api.fetchAttachmentsForMessageIds(listOf(msgId))[msgId] ?: return@launch
+                            val existingType = messages.firstOrNull { it.id == msgId }?.messageType
+                            val msgTypeMap = if (existingType != null) mapOf(msgId to existingType) else emptyMap()
+                            val hydrated = api.fetchAttachmentsForMessageIds(listOf(msgId), msgTypeMap)[msgId] ?: return@launch
                             messages = messages.map { m ->
                                 if (m.id == msgId) m.copy(attachment = hydrated) else m
                             }
@@ -378,6 +390,9 @@ private fun QuidIbiApp(
                     )
                 }.onSuccess { confirmed ->
                     failedMediaByClientId.remove(clientMsgId)
+                    if (media.cachedFile.parentFile?.name in setOf("voice", "media_staging")) {
+                        media.cachedFile.delete()
+                    }
                     messages = messages.map { m ->
                         if (m.clientMessageId == clientMsgId) confirmed else m
                     }.distinctBy { it.id }
@@ -431,19 +446,51 @@ private fun QuidIbiApp(
             onSendMedia = { media, caption ->
                 if (!isOnline) {
                     val cid = UUID.randomUUID().toString()
+                    val tempId = "temp_$cid"
+                    val offlineErr = "Connexion perdue : appuie sur Réessayer dès que le réseau revient."
                     failedMediaByClientId[cid] = media to caption
-                    error = "Connexion perdue : appuie sur Réessayer dès que le réseau revient."
+                    messages = messages + QiMessage(
+                        id = tempId,
+                        senderId = p.id,
+                        body = caption,
+                        createdAt = "",
+                        messageType = media.messageType,
+                        clientMessageId = cid,
+                        attachment = QiAttachment(
+                            id = tempId,
+                            messageId = tempId,
+                            storagePath = "",
+                            mimeType = media.mimeType,
+                            originalFilename = media.originalFilename,
+                            byteSize = media.byteSize,
+                            durationMs = media.durationMs,
+                            width = media.width,
+                            height = media.height,
+                            signedUrl = media.uri?.toString() ?: media.cachedFile.toURI().toString(),
+                            kind = media.kind
+                        ),
+                        transferState = TransferState.FAILED,
+                        uploadError = offlineErr
+                    )
+                    error = offlineErr
                 } else {
                     sendMediaInternal(media, caption)
                 }
             },
             onRetryFailedMedia = { failedMsg ->
+                if (busy) return@ChatScreen
                 val cid = failedMsg.clientMessageId ?: return@ChatScreen
                 val saved = failedMediaByClientId[cid] ?: return@ChatScreen
                 sendMediaInternal(saved.first, saved.second, existingClientMsgId = cid)
             },
             onRemoveFailedMedia = { failedMsg ->
-                failedMsg.clientMessageId?.let { failedMediaByClientId.remove(it) }
+                val cid = failedMsg.clientMessageId
+                if (cid != null) {
+                    val removed = failedMediaByClientId.remove(cid)
+                    if (removed?.first?.cachedFile?.parentFile?.name in setOf("voice", "media_staging")) {
+                        removed?.first?.cachedFile?.delete()
+                    }
+                }
                 messages = messages.filterNot { it.id == failedMsg.id }
             },
             onDownloadDocument = { url, filename, mimeType ->
@@ -481,6 +528,7 @@ private fun QuidIbiApp(
             },
             onLogout = {
                 store.clear()
+                PushTokenSync.clearSyncedState(context)
                 profile = null
                 conversations = emptyList()
                 messages = emptyList()
@@ -567,7 +615,7 @@ private fun HomeScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("Discussions", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            IconButton(onClick = refresh) { Icon(Icons.Default.Chat, contentDescription = "Actualiser", tint = Violet) }
+            IconButton(onClick = refresh) { Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = "Actualiser", tint = Violet) }
         }
         if (error != null) Text(error, color = Pink, modifier = Modifier.padding(horizontal = 18.dp))
         if (conversations.isEmpty()) {
@@ -665,15 +713,25 @@ private fun ChatScreen(
         }
     }
 
+    fun startVoiceCapture() {
+        voiceRecorder.stopPreview()
+        isPreviewPlaying = false
+        voiceDraft?.cachedFile?.delete()
+        voiceDraft = null
+        pendingMedia?.cachedFile?.delete()
+        pendingMedia = null
+        voiceRecorder.startRecording()
+            .onSuccess {
+                isRecordingVoice = true
+                showAttachTray = false
+            }
+            .onFailure { onMediaError(it.message ?: "Impossible de démarrer l'enregistrement.") }
+    }
+
     // Permissions runtime Microphone & Caméra
     val askMicPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
-            voiceRecorder.startRecording()
-                .onSuccess {
-                    isRecordingVoice = true
-                    showAttachTray = false
-                }
-                .onFailure { onMediaError(it.message ?: "Impossible de démarrer l'enregistrement.") }
+            startVoiceCapture()
         } else {
             onMediaError("Autorisation du microphone refusée dans Android.")
         }
@@ -828,12 +886,7 @@ private fun ChatScreen(
             },
             onStartVoice = {
                 if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                    voiceRecorder.startRecording()
-                        .onSuccess {
-                            isRecordingVoice = true
-                            showAttachTray = false
-                        }
-                        .onFailure { onMediaError(it.message ?: "Erreur d'enregistrement vocal.") }
+                    startVoiceCapture()
                 } else {
                     askMicPerm.launch(Manifest.permission.RECORD_AUDIO)
                 }

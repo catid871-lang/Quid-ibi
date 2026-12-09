@@ -3,19 +3,52 @@ package com.cayonexus.quidibi.push
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.cayonexus.quidibi.MainActivity
-import com.cayonexus.quidibi.R
+import com.cayonexus.quidibi.data.SessionStore
+import com.cayonexus.quidibi.data.SupabaseApi
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 
 class QuidIbiMessagingService : FirebaseMessagingService() {
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     override fun onNewToken(token: String) {
-        getSharedPreferences("qi_pending", Context.MODE_PRIVATE).edit().putString("fcm_token",token).apply()
+        PushTokenSync.storePendingToken(this, token)
+        val session = runCatching { SessionStore(this) }.getOrNull() ?: return
+        val userId = session.userId()
+        val hasAccess = !session.access().isNullOrBlank()
+        if (!userId.isNullOrBlank() && hasAccess) {
+            val api = SupabaseApi(session)
+            val syncJob = serviceScope.launch {
+                PushTokenSync.syncToken(applicationContext, userId, token) { uid, tok ->
+                    api.registerDevice(uid, tok)
+                }
+            }
+            if (Looper.myLooper() != Looper.getMainLooper()) {
+                runBlocking {
+                    withTimeoutOrNull(10_000L) {
+                        syncJob.join()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        serviceScope.cancel()
+        super.onDestroy()
     }
     override fun onMessageReceived(message: RemoteMessage) {
         val channelId="qi_messages"
