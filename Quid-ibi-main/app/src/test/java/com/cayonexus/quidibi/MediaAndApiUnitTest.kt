@@ -492,10 +492,13 @@ class MediaAndApiUnitTest {
         val prefs = InMemoryTokenPrefs()
         var shouldFail = true
         var calls = 0
-        val coordinator = PushTokenSyncCoordinator(prefs) { _, _ ->
-            calls++
-            if (shouldFail) throw IOException("network down")
-        }
+        val coordinator = PushTokenSyncCoordinator(
+            prefs = prefs,
+            registerRemote = { _, _ ->
+                calls++
+                if (shouldFail) throw IOException("network down")
+            }
+        )
 
         val userA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         val userB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
@@ -546,9 +549,12 @@ class MediaAndApiUnitTest {
 
         val prefs = InMemoryTokenPrefs()
         val syncedTokens = mutableListOf<String>()
-        val coordinator = PushTokenSyncCoordinator(prefs) { _, tok ->
-            syncedTokens += tok
-        }
+        val coordinator = PushTokenSyncCoordinator(
+            prefs = prefs,
+            registerRemote = { _, tok ->
+                syncedTokens += tok
+            }
+        )
         val userA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
         assertTrue(coordinator.syncToken(userA, "tok1"))
@@ -583,10 +589,13 @@ class MediaAndApiUnitTest {
 
         val prefs = InMemoryTokenPrefs()
         val calls = AtomicInteger(0)
-        val coordinator = PushTokenSyncCoordinator(prefs) { _, _ ->
-            calls.incrementAndGet()
-            delay(60L)
-        }
+        val coordinator = PushTokenSyncCoordinator(
+            prefs = prefs,
+            registerRemote = { _, _ ->
+                calls.incrementAndGet()
+                delay(60L)
+            }
+        )
         val userA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
         val results = listOf(
@@ -619,13 +628,16 @@ class MediaAndApiUnitTest {
         val allowFirstCallToFinish = CompletableDeferred<Unit>()
         val synced = mutableListOf<String>()
 
-        val coordinator = PushTokenSyncCoordinator(prefs) { _, tok ->
-            if (tok == "tok1") {
-                firstCallStarted.complete(Unit)
-                allowFirstCallToFinish.await()
+        val coordinator = PushTokenSyncCoordinator(
+            prefs = prefs,
+            registerRemote = { _, tok ->
+                if (tok == "tok1") {
+                    firstCallStarted.complete(Unit)
+                    allowFirstCallToFinish.await()
+                }
+                synced += tok
             }
-            synced += tok
-        }
+        )
         val userA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
         val firstJob = async { coordinator.syncToken(userA, "tok1") }
@@ -694,7 +706,10 @@ class MediaAndApiUnitTest {
         }
 
         var remoteCalls = 0
-        val coordinator = PushTokenSyncCoordinator(InMemoryTokenPrefs()) { _, _ -> remoteCalls++ }
+        val coordinator = PushTokenSyncCoordinator(
+            prefs = InMemoryTokenPrefs(),
+            registerRemote = { _, _ -> remoteCalls++ }
+        )
         assertFalse(coordinator.syncToken("   ", "valid-token"))
         assertFalse(coordinator.syncToken("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "   "))
         assertEquals(0, remoteCalls)
