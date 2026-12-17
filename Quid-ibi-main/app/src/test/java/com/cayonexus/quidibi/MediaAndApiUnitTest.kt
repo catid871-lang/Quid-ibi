@@ -478,15 +478,15 @@ class MediaAndApiUnitTest {
     fun pushTokenSync_retainsPendingOnErrorClearsOnSuccessAndDeduplicates() = runBlocking {
         class InMemoryTokenPrefs : PushTokenPrefs {
             var pending: String? = null
-            var syncedHash: String? = null
+            var storedHash: String? = null
             override fun getPendingToken(): String? = pending
             override fun setPendingToken(token: String) { pending = token }
             override fun clearPendingTokenIfMatches(token: String) {
                 if (pending == token) pending = null
             }
-            override fun getSyncedHash(): String? = syncedHash
-            override fun setSyncedHash(hash: String) { syncedHash = hash }
-            override fun clearSyncedHash() { syncedHash = null }
+            override fun getSyncedHash(): String? = storedHash
+            override fun setSyncedHash(hash: String) { storedHash = hash }
+            override fun clearSyncedHash() { storedHash = null }
         }
 
         val prefs = InMemoryTokenPrefs()
@@ -512,14 +512,14 @@ class MediaAndApiUnitTest {
         assertFalse(coordinator.syncPendingToken(userA))
         assertEquals(1, calls)
         assertEquals(tok1, prefs.pending)
-        assertNull(prefs.syncedHash)
+        assertNull(prefs.storedHash)
 
         // 3. Network returns -> sync succeeds, pending token cleared, hash saved
         shouldFail = false
         assertTrue(coordinator.syncPendingToken(userA))
         assertEquals(2, calls)
         assertNull(prefs.pending)
-        assertNotNull(prefs.syncedHash)
+        assertNotNull(prefs.storedHash)
 
         // 4. Subsequent sync with same (userA, tok1) is deduplicated (no extra network call)
         assertTrue(coordinator.syncToken(userA, tok1))
@@ -536,15 +536,15 @@ class MediaAndApiUnitTest {
     fun pushTokenSync_rotatesTokenFromTok1ToTok2AndDeduplicatesNewToken() = runBlocking {
         class InMemoryTokenPrefs : PushTokenPrefs {
             var pending: String? = null
-            var syncedHash: String? = null
+            var storedHash: String? = null
             override fun getPendingToken(): String? = pending
             override fun setPendingToken(token: String) { pending = token }
             override fun clearPendingTokenIfMatches(token: String) {
                 if (pending == token) pending = null
             }
-            override fun getSyncedHash(): String? = syncedHash
-            override fun setSyncedHash(hash: String) { syncedHash = hash }
-            override fun clearSyncedHash() { syncedHash = null }
+            override fun getSyncedHash(): String? = storedHash
+            override fun setSyncedHash(hash: String) { storedHash = hash }
+            override fun clearSyncedHash() { storedHash = null }
         }
 
         val prefs = InMemoryTokenPrefs()
@@ -576,15 +576,15 @@ class MediaAndApiUnitTest {
     fun pushTokenSync_concurrentSyncCallsOnlyInvokeRemoteOnce() = runBlocking {
         class InMemoryTokenPrefs : PushTokenPrefs {
             var pending: String? = null
-            var syncedHash: String? = null
+            var storedHash: String? = null
             override fun getPendingToken(): String? = pending
             override fun setPendingToken(token: String) { pending = token }
             override fun clearPendingTokenIfMatches(token: String) {
                 if (pending == token) pending = null
             }
-            override fun getSyncedHash(): String? = syncedHash
-            override fun setSyncedHash(hash: String) { syncedHash = hash }
-            override fun clearSyncedHash() { syncedHash = null }
+            override fun getSyncedHash(): String? = storedHash
+            override fun setSyncedHash(hash: String) { storedHash = hash }
+            override fun clearSyncedHash() { storedHash = null }
         }
 
         val prefs = InMemoryTokenPrefs()
@@ -612,15 +612,15 @@ class MediaAndApiUnitTest {
     fun pushTokenSync_preservesRotatedTok2WhenInFlightTok1CompletesAfterRotation() = runBlocking {
         class InMemoryTokenPrefs : PushTokenPrefs {
             var pending: String? = null
-            var syncedHash: String? = null
+            var storedHash: String? = null
             override fun getPendingToken(): String? = pending
             override fun setPendingToken(token: String) { pending = token }
             override fun clearPendingTokenIfMatches(token: String) {
                 if (pending == token) pending = null
             }
-            override fun getSyncedHash(): String? = syncedHash
-            override fun setSyncedHash(hash: String) { syncedHash = hash }
-            override fun clearSyncedHash() { syncedHash = null }
+            override fun getSyncedHash(): String? = storedHash
+            override fun setSyncedHash(hash: String) { storedHash = hash }
+            override fun clearSyncedHash() { storedHash = null }
         }
 
         val prefs = InMemoryTokenPrefs()
@@ -694,15 +694,15 @@ class MediaAndApiUnitTest {
 
         class InMemoryTokenPrefs : PushTokenPrefs {
             var pending: String? = null
-            var syncedHash: String? = null
+            var storedHash: String? = null
             override fun getPendingToken(): String? = pending
             override fun setPendingToken(token: String) { pending = token }
             override fun clearPendingTokenIfMatches(token: String) {
                 if (pending == token) pending = null
             }
-            override fun getSyncedHash(): String? = syncedHash
-            override fun setSyncedHash(hash: String) { syncedHash = hash }
-            override fun clearSyncedHash() { syncedHash = null }
+            override fun getSyncedHash(): String? = storedHash
+            override fun setSyncedHash(hash: String) { storedHash = hash }
+            override fun clearSyncedHash() { storedHash = null }
         }
 
         var remoteCalls = 0
